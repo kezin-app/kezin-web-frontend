@@ -1,179 +1,218 @@
-// Small HTTP client for kezin-back.
-// - adds Accept-Language, X-Client-Platform: web and the Bearer token;
-// - refreshes the access token once on 401 (POST /v1/auth/refresh);
-// - in mock mode answers from src/api/mock.ts instead of the network.
-import { config } from '../lib/config';
-import type { ApiErrorBody, Lang, Tokens } from './types';
-import { mockFetch } from './mock';
+import type { ErrorEnvelope, RefreshResponse, Tokens } from './types';
+
+/**
+ * HTTP client for kezin-back.
+ * - Adds Accept-Language, X-Client-Platform=web, X-App-Version and X-Client-Instance headers.
+ * - Adds the user's Bearer token when signed in.
+ * - On 401 refreshes the session once (single flight) and repeats the request.
+ * - Errors are thrown as ApiError with the backend `details.error_code`.
+ */
+
+const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
+const APP_VERSION = '1.0.0';
+const SESSION_KEY = 'kezin.session';
+const INSTANCE_KEY = 'kezin.instance';
 
 export class ApiError extends Error {
   status: number;
-  errorCode: string;
-  /** Extra fields of the error envelope: attempts_left, retry_at, offer… */
-  details: Record<string, unknown>;
-  constructor(status: number, message: string, errorCode = 'UNKNOWN', details: Record<string, unknown> = {}) {
+  code: string;
+  details: ErrorEnvelope['details'] | null;
+
+  constructor(status: number, code: string, message: string, details: ErrorEnvelope['details'] | null = null) {
     super(message);
+    this.name = 'ApiError';
     this.status = status;
-    this.errorCode = errorCode;
+    this.code = code;
     this.details = details;
   }
 }
 
-type Query = Record<string, string | number | boolean | string[] | undefined | null>;
-
-interface RequestOptions {
-  query?: Query;
-  body?: unknown;
-  /** Send the token if there is one (default true). */
-  auth?: boolean;
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
 }
 
-// ---- session (tokens) ----------------------------------------------------
+// ---------- Session storage ----------
 
-const SESSION_KEY = 'kezin.session';
-let session: Tokens | null = readSession();
-const listeners = new Set<(signedIn: boolean) => void>();
+export type Session = { tokens: Tokens; userId: string };
 
-function readSession(): Tokens | null {
-  if (typeof window === 'undefined') return null;
+let session: Session | null = loadSession();
+const sessionListeners = new Set<(s: Session | null, reason?: 'expired') => void>();
+
+function loadSession(): Session | null {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
-    return raw ? (JSON.parse(raw) as Tokens) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Session;
+    if (!parsed?.tokens?.refresh_token) return null;
+    if (new Date(parsed.tokens.refresh_expires_at).getTime() < Date.now()) return null;
+    return parsed;
   } catch {
     return null;
   }
 }
 
-export function getSession(): Tokens | null {
+export function getSession(): Session | null {
   return session;
 }
 
-export function setSession(tokens: Tokens | null): void {
-  session = tokens;
-  if (typeof window === 'undefined') return;
+export function setSession(next: Session | null, reason?: 'expired') {
+  session = next;
   try {
-    if (tokens) localStorage.setItem(SESSION_KEY, JSON.stringify(tokens));
+    if (next) localStorage.setItem(SESSION_KEY, JSON.stringify(next));
     else localStorage.removeItem(SESSION_KEY);
   } catch {
-    /* storage can be unavailable (private mode); the session then lives in memory */
+    /* ignore */
   }
-  listeners.forEach((fn) => fn(tokens !== null));
+  sessionListeners.forEach((listener) => listener(next, reason));
 }
 
-const expiredListeners = new Set<() => void>();
-/** Called when the session could not be refreshed (BRQ-01 A18, Figma 13 C4). */
-export function onSessionExpired(fn: () => void): () => void {
-  expiredListeners.add(fn);
-  return () => expiredListeners.delete(fn);
-}
-
-export function onSessionChange(fn: (signedIn: boolean) => void): () => void {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
-}
-
-// ---- server -------------------------------------------------------------
-
-/** Full backend address used while rendering on the server, e.g. http://localhost:8000 */
-let serverApiBase = '';
-export function setServerApiBase(base: string): void {
-  serverApiBase = base.replace(/\/+$/, '');
-}
-
-// ---- language ------------------------------------------------------------
-
-let currentLang: Lang = 'ru';
-export function setApiLanguage(lang: Lang): void {
-  currentLang = lang;
-}
-
-// ---- requests ------------------------------------------------------------
-
-function buildUrl(path: string, query?: Query): string {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query ?? {})) {
-    if (value === undefined || value === null || value === '') continue;
-    if (Array.isArray(value)) value.forEach((v) => params.append(key, v));
-    else params.append(key, String(value));
-  }
-  const qs = params.toString();
-  const base = typeof window === 'undefined' ? serverApiBase : config.apiBaseUrl;
-  return `${base}${path}${qs ? `?${qs}` : ''}`;
-}
-
-async function send(method: string, path: string, opts: RequestOptions, token: string | null) {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'Accept-Language': currentLang,
-    'X-Client-Platform': 'web',
+export function onSessionChange(listener: (s: Session | null, reason?: 'expired') => void) {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
   };
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  if (config.useMocks) {
-    return mockFetch(method, path, opts.query ?? {}, opts.body, token, currentLang);
-  }
-
-  const res = await fetch(buildUrl(path, opts.query), {
-    method,
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
-  const text = await res.text();
-  let json: unknown = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-  return { status: res.status, json };
 }
+
+// ---------- Headers ----------
+
+let language = 'ru';
+export function setApiLanguage(lang: string) {
+  language = lang;
+}
+
+function clientInstance(): string {
+  try {
+    let id = localStorage.getItem(INSTANCE_KEY);
+    if (!id) {
+      id = (crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`).replace(/[^a-zA-Z0-9]/g, '');
+      id = id.slice(0, 32).padEnd(16, '0');
+      localStorage.setItem(INSTANCE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'webanonymous00000';
+  }
+}
+
+// ---------- Refresh ----------
 
 let refreshing: Promise<boolean> | null = null;
 
-async function refreshTokens(): Promise<boolean> {
+async function refreshSession(): Promise<boolean> {
   const current = session;
   if (!current) return false;
-  refreshing ??= (async () => {
-    try {
-      const { status, json } = await send('POST', '/v1/auth/refresh', { body: { refresh_token: current.refresh_token } }, null);
-      if (status === 200 && json && typeof json === 'object' && 'tokens' in json) {
-        setSession((json as { tokens: Tokens }).tokens);
+  if (!refreshing) {
+    refreshing = (async () => {
+      try {
+        const response = await fetch(`${BASE_URL}/v1/auth/refresh`, {
+          method: 'POST',
+          headers: baseHeaders(true),
+          body: JSON.stringify({ refresh_token: current.tokens.refresh_token }),
+        });
+        if (!response.ok) {
+          setSession(null, 'expired');
+          return false;
+        }
+        const data = (await response.json()) as RefreshResponse;
+        setSession({ tokens: data.tokens, userId: current.userId });
         return true;
+      } catch {
+        return false;
+      } finally {
+        refreshing = null;
       }
-    } catch {
-      /* network error: treat as failed refresh */
-    }
-    setSession(null);
-    expiredListeners.forEach((fn) => fn());
-    return false;
-  })().finally(() => {
-    refreshing = null;
-  });
+    })();
+  }
   return refreshing;
 }
 
-export async function api<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-  const useAuth = opts.auth !== false;
-  let token = useAuth ? session?.access_token ?? null : null;
+function baseHeaders(json: boolean): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Accept-Language': language,
+    'X-Client-Platform': 'web',
+    'X-App-Version': APP_VERSION,
+    'X-Client-Instance': clientInstance(),
+  };
+  if (json) headers['Content-Type'] = 'application/json';
+  return headers;
+}
 
-  let result;
+// ---------- Request ----------
+
+export type Query = Record<string, string | number | boolean | null | undefined | (string | number)[]>;
+
+export function buildQuery(query?: Query): string {
+  if (!query) return '';
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) value.forEach((v) => params.append(key, String(v)));
+    else params.append(key, String(value));
+  }
+  const s = params.toString();
+  return s ? `?${s}` : '';
+}
+
+type RequestOptions = {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  query?: Query;
+  body?: unknown;
+  /** Send the Bearer token if signed in (default true). */
+  auth?: boolean;
+  signal?: AbortSignal;
+};
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { method = 'GET', query, body, auth = true, signal } = options;
+  const url = `${BASE_URL}${path}${buildQuery(query)}`;
+
+  const send = async (): Promise<Response> => {
+    const headers = baseHeaders(body !== undefined);
+    if (auth && session) headers.Authorization = `Bearer ${session.tokens.access_token}`;
+    return fetch(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+  };
+
+  let response: Response;
   try {
-    result = await send(method, path, opts, token);
-  } catch {
-    throw new ApiError(0, 'network');
+    response = await send();
+    if (response.status === 401 && auth && session) {
+      const refreshed = await refreshSession();
+      // Refreshed: repeat with the new token. Session ended: repeat as a guest, so public
+      // pages still open; signed-in endpoints then answer 401 and the page shows sign-in.
+      if (refreshed || !session) response = await send();
+    }
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError') throw error;
+    throw new ApiError(0, 'NETWORK_ERROR', 'Network error');
   }
 
-  if (result.status === 401 && token) {
-    const ok = await refreshTokens();
-    if (ok) {
-      token = session?.access_token ?? null;
-      result = await send(method, path, opts, token);
+  if (response.status === 204) return undefined as T;
+
+  let data: unknown = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
     }
   }
 
-  if (result.status >= 200 && result.status < 300) return result.json as T;
-
-  const body = result.json as ApiErrorBody | null;
-  throw new ApiError(result.status, body?.message ?? `HTTP ${result.status}`, body?.details?.error_code, (body?.details ?? {}) as Record<string, unknown>);
+  if (!response.ok) {
+    const envelope = data as Partial<ErrorEnvelope> | null;
+    const details = envelope?.details ?? null;
+    throw new ApiError(
+      response.status,
+      details?.error_code ?? `HTTP_${response.status}`,
+      envelope?.message ?? response.statusText,
+      details,
+    );
+  }
+  return data as T;
 }

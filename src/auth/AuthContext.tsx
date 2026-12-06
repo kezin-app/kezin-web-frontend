@@ -1,81 +1,115 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { getSession, onSessionChange, setSession } from '../api/client';
-import { getMe, getPlansBadge, getUnreadCount, signOut as apiSignOut } from '../api/endpoints';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { getSession, onSessionChange, setSession, type Session } from '../api/client';
+import { api } from '../api/endpoints';
 import type { Me, Tokens } from '../api/types';
 
-interface AuthValue {
-  /** false until the browser has read the saved session (the server always renders as a guest). */
-  ready: boolean;
+type AuthValue = {
+  session: Session | null;
   signedIn: boolean;
   me: Me | null;
-  /** Unread notifications (BRQ-10 R6) and unread chat messages of My events (BRQ-08 R7). */
-  badges: { notifications: number; myEvents: number };
-  signIn: (tokens: Tokens) => void;
-  signOut: () => Promise<void>;
-  refreshMe: () => void;
+  unreadNotifications: number;
+  unreadChats: number;
+  /** True right after the session ended by itself (refresh failed). */
+  expired: boolean;
+  signIn: (tokens: Tokens, userId: string) => void;
+  signOut: (scope?: 'this_device' | 'all_devices') => Promise<void>;
+  reloadMe: () => Promise<Me | null>;
   refreshBadges: () => void;
-  setNotificationsBadge: (n: number) => void;
-}
+  setUnreadNotifications: (n: number) => void;
+};
 
 const AuthContext = createContext<AuthValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  // Start as a guest on both server and browser so the first render matches (hydration).
-  const [ready, setReady] = useState(false);
-  const [signedIn, setSignedIn] = useState(false);
+  const [session, setSessionState] = useState<Session | null>(getSession);
   const [me, setMe] = useState<Me | null>(null);
-  const [badges, setBadges] = useState({ notifications: 0, myEvents: 0 });
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [unreadChats, setUnreadChats] = useState(0);
+  const [expired, setExpired] = useState(false);
 
-  useEffect(() => {
-    setSignedIn(getSession() !== null);
-    setReady(true);
-    return onSessionChange(setSignedIn);
+  useEffect(
+    () =>
+      onSessionChange((next, reason) => {
+        setSessionState(next);
+        if (!next) {
+          setMe(null);
+          setUnreadNotifications(0);
+          setUnreadChats(0);
+        }
+        setExpired(reason === 'expired');
+      }),
+    [],
+  );
+
+  const reloadMe = useCallback(async () => {
+    if (!getSession()) return null;
+    try {
+      const value = await api.me();
+      setMe(value);
+      return value;
+    } catch {
+      return null;
+    }
   }, []);
 
   const refreshBadges = useCallback(() => {
     if (!getSession()) return;
-    Promise.all([getUnreadCount(), getPlansBadge()])
-      .then(([n, p]) => setBadges({ notifications: n.unread_count, myEvents: p.unread_chat_messages }))
-      .catch(() => undefined);
-  }, []);
-
-  const refreshMe = useCallback(() => {
-    if (getSession()) getMe().then(setMe).catch(() => undefined);
+    api.unreadCount().then((r) => setUnreadNotifications(r.unread_count), () => {});
+    api.plansBadge().then((r) => setUnreadChats(r.unread_chat_messages), () => {});
   }, []);
 
   useEffect(() => {
-    if (!signedIn) {
-      setMe(null);
-      setBadges({ notifications: 0, myEvents: 0 });
-      return;
-    }
-    refreshMe();
+    if (!session) return;
+    reloadMe();
     refreshBadges();
-  }, [signedIn, refreshMe, refreshBadges]);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refreshBadges();
+    }, 60_000);
+    const onVisible = () => document.visibilityState === 'visible' && refreshBadges();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // Re-run only when the signed-in user changes, not on every token refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.userId, reloadMe, refreshBadges]);
 
-  const value: AuthValue = {
-    ready,
-    signedIn,
-    me,
-    badges,
-    signIn: (tokens) => setSession(tokens),
-    signOut: async () => {
-      try {
-        await apiSignOut();
-      } catch {
-        /* the local session is cleared anyway */
-      }
-      setSession(null);
-    },
-    refreshMe,
-    refreshBadges,
-    setNotificationsBadge: (n) => setBadges((b) => ({ ...b, notifications: n })),
-  };
+  const signIn = useCallback((tokens: Tokens, userId: string) => {
+    setSession({ tokens, userId });
+  }, []);
+
+  const signOut = useCallback(async (scope: 'this_device' | 'all_devices' = 'this_device') => {
+    try {
+      await api.signOut(scope);
+    } catch {
+      /* the local session is cleared anyway */
+    }
+    setSession(null);
+  }, []);
+
+  const value = useMemo<AuthValue>(
+    () => ({
+      session,
+      signedIn: !!session,
+      me,
+      unreadNotifications,
+      unreadChats,
+      expired,
+      signIn,
+      signOut,
+      reloadMe,
+      refreshBadges,
+      setUnreadNotifications,
+    }),
+    [session, me, unreadNotifications, unreadChats, expired, signIn, signOut, reloadMe, refreshBadges],
+  );
+
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthValue {
-  const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
-  return ctx;
+  const value = useContext(AuthContext);
+  if (!value) throw new Error('useAuth must be used inside AuthProvider');
+  return value;
 }

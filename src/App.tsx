@@ -1,81 +1,152 @@
-// Routes of the website (BRQ-12 4.3, URL patterns confirmed 2026-11-18).
-import { useEffect } from 'react';
+import { useEffect, useMemo, type ReactNode } from 'react';
 import { setApiLanguage } from './api/client';
-import type { Lang } from './api/types';
-import { AuthProvider } from './auth/AuthContext';
-import { SnackbarProvider } from './components/Feedback';
-import { HandoffProvider } from './components/Handoff';
-import { Layout } from './components/Layout';
-import { DEFAULT_LANG, I18nProvider, detectLang, isLang } from './i18n';
-import { AppConfigProvider } from './lib/appConfig';
-import { config } from './lib/config';
-import { Redirect, matchPath, useLocation } from './lib/router';
-import { AboutPage } from './pages/AboutPage';
-import { ComplaintPage } from './pages/ComplaintPage';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { NotFoundState } from './components/ErrorState';
+import { HandoffProvider, useHandoff } from './components/Handoff';
+import { Layout, type Section } from './components/Layout';
+import { ButtonLink, Loading, StateView, ToastProvider } from './components/ui';
+import { DEFAULT_LANG, I18nProvider, detectLang, isLang, rememberLang, useI18n, type Lang } from './i18n';
+import { CatalogProvider, useCatalog } from './lib/catalog';
+import { useDocumentMeta } from './lib/meta';
+import { paths } from './lib/paths';
+import { Redirect, RouterProvider, matchPath, useRouter } from './lib/router';
 import { EventPage } from './pages/EventPage';
 import { FeedPage } from './pages/FeedPage';
 import { LegalPage } from './pages/LegalPage';
 import { MyEventsPage } from './pages/MyEventsPage';
-import { NotFoundPage } from './pages/NotFoundPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { PrivateLinkPage } from './pages/PrivateLinkPage';
-import { ProfilePage, UserProfileLinkPage } from './pages/ProfilePage';
+import { ProfilePage } from './pages/ProfilePage';
+import { RegistrationWall, type WallKind } from './pages/RegistrationWall';
 import { SignInPage } from './pages/SignInPage';
 
-export function App() {
-  const { pathname, search } = useLocation();
-  const segments = pathname.split('/').filter(Boolean);
-  const first = segments[0];
-  const qs = search.toString() ? `?${search.toString()}` : '';
+export default function App() {
+  return (
+    <RouterProvider>
+      <AuthProvider>
+        <ToastProvider>
+          <Routes />
+        </ToastProvider>
+      </AuthProvider>
+    </RouterProvider>
+  );
+}
 
-  // No language prefix → HTTP 302 to the language from the cookie / Accept-Language, default ru (S4 step 2).
-  // Short links shared from the app (https://kezin.kz/e/{id}, /i/{token}, /u/{id}) get the prefix too.
-  if (!first) return <Redirect to={`/${detectLang()}/${config.defaultCity}`} />;
-  if (['e', 'i', 'u'].includes(first)) return <Redirect to={`/${detectLang()}${pathname}${qs}`} />;
+/** Top-level routing: everything below `/:lang/...`; links without a prefix redirect (BRQ-12 S4). */
+function Routes() {
+  const { location } = useRouter();
+  const path = location.pathname.replace(/\/+$/, '') || '/';
 
-  const lang = isLang(first) ? first : DEFAULT_LANG;
-  setApiLanguage(lang);
+  if (path === '/') return <Redirect to={`/${detectLang()}`} />;
+
+  // Links produced by the backend and the app: https://kezin.kz/e/{id}, https://kezin.kz/i/{token}
+  const bare = matchPath('/:kind/:value', path);
+  if (bare && (bare.kind === 'e' || bare.kind === 'i')) {
+    return <Redirect to={`/${detectLang()}/${bare.kind}/${encodeURIComponent(bare.value)}${location.search}`} />;
+  }
+  const bareLegal = matchPath('/legal/:type', path);
+  if (bareLegal) return <Redirect to={`/${detectLang()}/legal/${bareLegal.type}`} />;
+
+  const segment = path.split('/')[1];
+  if (!isLang(segment)) {
+    // Unsupported language prefix → 404 (A8), rendered in the default language.
+    return (
+      <LangShell lang={DEFAULT_LANG}>
+        <Layout section={null}>
+          <NotFoundState />
+        </Layout>
+      </LangShell>
+    );
+  }
+  return (
+    <LangShell lang={segment}>
+      <LangRoutes lang={segment} path={path} />
+    </LangShell>
+  );
+}
+
+function LangShell({ lang, children }: { lang: Lang; children: ReactNode }) {
+  // Set before children render so every request carries the page language.
+  useMemo(() => setApiLanguage(lang), [lang]);
+  useEffect(() => rememberLang(lang), [lang]);
   return (
     <I18nProvider lang={lang}>
-      <LangSync lang={lang} />
-      <AppConfigProvider>
-        <AuthProvider>
-          <SnackbarProvider>
-            <HandoffProvider>
-              <Layout>{isLang(first) ? <LangRoutes pathname={pathname} /> : <NotFoundPage /> /* A8 */}</Layout>
-            </HandoffProvider>
-          </SnackbarProvider>
-        </AuthProvider>
-      </AppConfigProvider>
+      <CatalogProvider lang={lang}>
+        <HandoffProvider>
+          <HandoffFromQuery />
+          {children}
+        </HandoffProvider>
+      </CatalogProvider>
     </I18nProvider>
   );
 }
 
-function LangSync({ lang }: { lang: Lang }) {
+/** Opens the "Open in the app" dialog after a guest signed in from ⊕ (A13: sign-in first, then the dialog). */
+function HandoffFromQuery() {
+  const { location, navigate } = useRouter();
+  const { signedIn } = useAuth();
+  const openHandoff = useHandoff();
   useEffect(() => {
-    document.documentElement.lang = lang;
-  }, [lang]);
+    const params = new URLSearchParams(location.search);
+    if (params.get('handoff') !== 'create' || !signedIn) return;
+    params.delete('handoff');
+    const q = params.toString();
+    navigate(`${location.pathname}${q ? `?${q}` : ''}`, { replace: true });
+    openHandoff({ kind: 'create' });
+  }, [location.pathname, location.search, signedIn, navigate, openHandoff]);
   return null;
 }
 
-function LangRoutes({ pathname }: { pathname: string }) {
-  let m: Record<string, string> | null;
+function LangRoutes({ lang, path }: { lang: Lang; path: string }) {
+  const { signedIn, expired } = useAuth();
+  const { location } = useRouter();
+  const catalog = useCatalog();
 
-  if ((m = matchPath('/:lang', pathname))) return <Redirect to={`/${m.lang}/${config.defaultCity}`} />;
-  if ((m = matchPath('/:lang/e/:eventId', pathname))) return <EventPage eventId={m.eventId} />;
-  if ((m = matchPath('/:lang/i/:token', pathname))) return <PrivateLinkPage token={m.token} />;
-  if ((m = matchPath('/:lang/u/:userId', pathname))) return <UserProfileLinkPage userId={m.userId} />;
-  if (matchPath('/:lang/sign-in', pathname)) return <SignInPage />;
-  if (matchPath('/:lang/my-events', pathname)) return <MyEventsPage />;
-  if (matchPath('/:lang/notifications', pathname)) return <NotificationsPage />;
-  if (matchPath('/:lang/me', pathname)) return <ProfilePage />;
-  if (matchPath('/:lang/complaint', pathname)) return <ComplaintPage />;
-  if (matchPath('/:lang/about', pathname)) return <AboutPage />;
-  if (matchPath('/:lang/legal', pathname)) return <LegalPage />;
-  if ((m = matchPath('/:lang/legal/:documentId', pathname))) return <LegalPage documentId={m.documentId} />;
-  if ((m = matchPath('/:lang/:city', pathname))) return <FeedPage citySlug={m.city} />;
-  if ((m = matchPath('/:lang/:city/:category', pathname))) return <FeedPage citySlug={m.city} categorySlug={m.category} />;
-  if ((m = matchPath('/:lang/:city/:category/:district', pathname)))
-    return <FeedPage citySlug={m.city} categorySlug={m.category} districtSlug={m.district} />;
-  return <NotFoundPage />;
+  const page = (section: Section, content: ReactNode) => <Layout section={section}>{content}</Layout>;
+
+  // Signed-in sections: wall for guests (A14); after the session expired, sign-in then the same page (A15).
+  const signedInOnly = (section: Section, wall: WallKind, content: ReactNode) => {
+    if (signedIn) return page(section, content);
+    if (expired) return <Redirect to={paths.signIn(lang, location.pathname + location.search)} />;
+    return page(section, <RegistrationWall kind={wall} />);
+  };
+
+  if (path === `/${lang}`) {
+    if (catalog.loading) return page('feed', <Loading label="…" />);
+    return <Redirect to={paths.feed(lang, catalog.defaultCity?.slug ?? 'almaty')} />;
+  }
+
+  let m: Record<string, string> | null;
+  if ((m = matchPath('/:lang/e/:eventId', path))) return page('feed', <EventPage eventId={m.eventId} />);
+  if ((m = matchPath('/:lang/i/:token', path))) return page('feed', <PrivateLinkPage token={m.token} />);
+  if (matchPath('/:lang/sign-in', path)) return page(null, <SignInPage />);
+  if (matchPath('/:lang/my-events', path)) return signedInOnly('myEvents', 'myEvents', <MyEventsPage />);
+  if (matchPath('/:lang/notifications', path)) return signedInOnly('notifications', 'notifications', <NotificationsPage />);
+  if (matchPath('/:lang/me', path)) return signedInOnly('profile', 'profile', <ProfilePage />);
+  if ((m = matchPath('/:lang/u/:userId', path))) {
+    // Profile links: guests get the registration wall with no profile data (A12, R11).
+    return page('profile', signedIn ? <OtherProfile /> : <RegistrationWall kind="profile" />);
+  }
+  if ((m = matchPath('/:lang/legal/:type', path))) return page(null, <LegalPage type={m.type} />);
+  if ((m = matchPath('/:lang/:city/:category?/:district?', path))) {
+    return page('feed', <FeedPage citySlug={m.city} categorySlug={m.category} districtSlug={m.district} />);
+  }
+  return page(null, <NotFoundState />);
+}
+
+/** Other users' profiles are app-only on the web (BRQ-12 §3). */
+function OtherProfile() {
+  const { t, lang } = useI18n();
+  const openHandoff = useHandoff();
+  useDocumentMeta({ title: `${t.nav.profile} — Kezin`, noindex: true, lang });
+  return (
+    <StateView title={t.handoff.title} text={t.handoff.text}>
+      <button type="button" className="btn btn--primary btn--block" onClick={() => openHandoff({ kind: 'other' })}>
+        {t.event.openInApp}
+      </button>
+      <ButtonLink variant="text" to={paths.me(lang)}>
+        {t.profile.title}
+      </ButtonLink>
+    </StateView>
+  );
 }

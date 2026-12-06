@@ -1,139 +1,248 @@
-// City Feed (BRQ-12 S5 step 3) and category / district pages (S2).
-// URL: /{lang}/{city} · /{lang}/{city}/{category} · /{lang}/{city}/{category}/{district}
-// Layout (Figma 20 · BRQ-12 «Лента», «Категория»): title + subtitle, chip row, ticket cards in 1/2/3 columns,
-// neighbour pages as Assist chips under the cards; empty page — illustration + «Создать встречу».
-import { getFeed } from '../api/endpoints';
+import { useMemo } from 'react';
+import { api } from '../api/endpoints';
+import type { FeedItem } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
-import { EventCard } from '../components/EventParts';
-import { SkeletonCards } from '../components/Feedback';
+import { EventCard } from '../components/EventCard';
+import { ErrorState, NotFoundState } from '../components/ErrorState';
 import { useHandoff } from '../components/Handoff';
-import { ErrorState, Pager, StateView } from '../components/ui';
+import { Button, Loading, EmptyIllustration, StateView, useToast } from '../components/ui';
 import { useI18n } from '../i18n';
-import { loadCatalogs } from '../lib/catalogs';
-import { useMeta, useQuery } from '../lib/hooks';
-import { Link, navigate, useLocation } from '../lib/router';
-import { NotFoundPage } from './NotFoundPage';
+import { useCatalog } from '../lib/catalog';
+import { useDocumentMeta } from '../lib/meta';
+import { paths } from '../lib/paths';
+import { Link, useRouter, useSearchParams } from '../lib/router';
+import { useAsync } from '../lib/useAsync';
+import { stubStatusForFeed } from './eventStatus';
 
-interface Props {
-  citySlug: string;
-  categorySlug?: string;
-  districtSlug?: string;
-}
+type FeedPageProps = { citySlug: string; categorySlug?: string; districtSlug?: string };
 
-export function FeedPage({ citySlug, categorySlug, districtSlug }: Props) {
-  const { lang, t, path } = useI18n();
+/**
+ * City Feed (BRQ-12 S5 step 3) and category / district pages (S2).
+ * Guests and category pages: published public events by start time, the same for everyone.
+ * Signed-in Feed: ranked by the backend as in the app (BRQ-03 R4) unless the user turned it off.
+ */
+export function FeedPage({ citySlug, categorySlug, districtSlug }: FeedPageProps) {
+  const { t, lang } = useI18n();
   const { signedIn, me } = useAuth();
-  const { search, pathname } = useLocation();
-  const handoff = useHandoff();
-  const page = Math.max(1, Number(search.get('page') ?? 1) || 1);
+  const catalog = useCatalog();
+  const { navigate, location } = useRouter();
+  const search = useSearchParams();
+  const page = Math.max(1, Number(search.get('page')) || 1);
 
-  const catalogs = useQuery(`catalogs:${lang}:${citySlug}`, () => loadCatalogs(lang, citySlug));
-  const cat = catalogs.data;
-  const city = cat?.cities.find((c) => c.slug === citySlug);
-  const category = categorySlug ? cat?.categories.find((c) => c.slug === categorySlug) : undefined;
-  const district = districtSlug && city ? cat?.districtsByCity[city.id]?.find((d) => d.slug === districtSlug) : undefined;
-  const unknownSlug = !!cat && (!city || (!!categorySlug && !category) || (!!districtSlug && !district));
+  const city = catalog.cityBySlug(citySlug);
+  const category = categorySlug ? catalog.categoryBySlug(categorySlug) : undefined;
 
-  // Only the city Feed of a signed-in user is personalized; guests and category pages get one list for everyone (R6).
-  const personalized = signedIn && !categorySlug && me?.settings.feed_mode !== 'non_personalized';
+  const districtsState = useAsync(() => api.districts(city!.id).then((r) => r.items), [city?.id, lang], !!city);
+  const districts = districtsState.data ?? [];
+  const district = districtSlug ? districts.find((d) => d.slug === districtSlug) : undefined;
 
-  const feedKey = city && !unknownSlug ? `feed:${lang}:${city.id}:${category?.id ?? ''}:${district?.id ?? ''}:${page}:${personalized ? 'p' : 'g'}` : null;
-  const feed = useQuery(feedKey, () =>
-    getFeed({ cityId: city!.id, categoryId: category?.id, districtId: district?.id, page, personalized }),
+  const isCategoryPage = !!categorySlug;
+  const byStartTime = isCategoryPage || !signedIn;
+  const ready = !!city && (!categorySlug || !!category) && (!districtSlug || !!district);
+
+  const feed = useAsync(
+    () =>
+      api.feed({
+        city_id: city!.id,
+        district_id: district?.id,
+        category_ids: category ? [category.id] : undefined,
+        page_number: page,
+        limit: 50,
+        sort_key: byStartTime ? 'start_at' : undefined,
+      }),
+    [city?.id, district?.id, category?.id, page, byStartTime, signedIn, lang],
+    ready,
   );
 
   const items = feed.data?.items ?? [];
-  const isEmpty = feed.status === 'success' && items.length === 0;
+  const empty = !feed.loading && !feed.error && items.length === 0;
+  const personalized = signedIn && !isCategoryPage && me?.settings.feed_mode !== 'non_personalized';
 
-  const title = !city
-    ? t('navFeed')
-    : category
-      ? district
-        ? t('categoryDistrictTitle', { category: category.name, district: district.name })
-        : t('categoryTitle', { category: category.name, city: city.name })
-      : personalized
-        ? t('feedTitlePersonal', { city: city.name })
-        : t('feedTitleCity', { city: city.name });
-  const subtitle =
-    category && city ? t('categoryIntro', { category: category.name, city: city.name }) : personalized ? t('feedSubtitlePersonal2') : t('feedSubtitleGuest');
+  let title = '';
+  let intro = '';
+  if (city) {
+    if (category && district) title = t.feed.categoryDistrictTitle(category.name, district.name);
+    else if (category) title = t.feed.categoryTitle(category.name, city.name);
+    else title = personalized ? t.feed.titlePersonal(city.name) : t.feed.titleGuest(city.name);
+    if (category) intro = t.feed.categoryIntro(category.name);
+    else intro = !signedIn ? t.feed.introGuest : personalized ? t.feed.introPersonal : t.feed.introNonPersonal;
+  }
 
-  useMeta({
-    title,
-    description: category && city ? t('categoryIntro', { category: category.name, city: city.name }) : t('metaDescription'),
-    // Empty pages and the personalized feed are not indexed (A7, R6).
-    noindex: isEmpty || personalized,
-    alternatePath: `/${citySlug}${categorySlug ? `/${categorySlug}` : ''}${districtSlug ? `/${districtSlug}` : ''}`,
+  const alternatePath = useMemo(() => {
+    const prefix = `/${lang}`;
+    return location.pathname.startsWith(prefix) ? location.pathname.slice(prefix.length) : location.pathname;
+  }, [location.pathname, lang]);
+
+  useDocumentMeta({
+    title: city ? (category ? `${title} — Kezin` : t.feed.pageTitle(city.name)) : 'Kezin',
+    description: intro,
+    // Signed-in personalized feed and empty pages are not indexed (R6, A7).
+    noindex: (signedIn && !isCategoryPage) || empty,
+    alternatePath: signedIn && !isCategoryPage ? undefined : alternatePath,
+    lang,
   });
 
-  if (catalogs.status === 'error') return <ErrorState error={catalogs.error} title={t('feedErrorTitle')} onRetry={catalogs.reload} />;
-  if (unknownSlug) return <NotFoundPage />; // A8
+  if (catalog.loading || (districtSlug && districtsState.loading && !districtsState.data)) return <Loading label={t.common.loading} />;
+  if (catalog.error) return <ErrorState error={catalog.error} onRetry={catalog.reload} />;
+  if (!city || (categorySlug && !category) || (districtSlug && !districtsState.loading && !district)) {
+    return <NotFoundState />;
+  }
 
-  const districts = (city && cat?.districtsByCity[city.id]) ?? [];
-  const base = `/${citySlug}`;
-  const chip = (key: string, to: string, label: string, active: boolean) => (
-    <Link key={key} to={path(to)} className={`filter-chip${active ? ' is-active' : ''}`} aria-current={active ? 'page' : undefined}>
-      {label}
-    </Link>
-  );
-
-  // Create (A13): guest → sign-in first, then the «Open in the app» dialog.
-  const onCreate = () => {
-    if (signedIn) handoff({ reason: 'create', appPath: 'create' });
-    else navigate(`${path('/sign-in')}?next=${encodeURIComponent(`${pathname}?handoff=create`)}`);
+  const goPage = (n: number) => {
+    const params = new URLSearchParams(location.search);
+    if (n <= 1) params.delete('page');
+    else params.set('page', String(n));
+    const q = params.toString();
+    navigate(`${location.pathname}${q ? `?${q}` : ''}`);
   };
 
-  // Neighbour pages under the cards (Figma: Shared/Chip/Assist) — internal links between catalog pages.
-  const neighbours = category
-    ? district
-      ? districts.filter((d) => d.id !== district.id).map((d) => ({ key: d.id, to: `${base}/${category.slug}/${d.slug}`, label: d.name }))
-      : (cat?.categories ?? []).filter((c) => c.id !== category.id).map((c) => ({ key: c.id, to: `${base}/${c.slug}`, label: c.name }))
-    : [];
-
   return (
-    <div className="content">
-      <header className="page-head">
-        <h1 className="t-headline">{title}</h1>
-        <p className="t-body-l">{subtitle}</p>
-      </header>
+    <>
+      <div className="page__intro">
+        <h1 className="t-headline-large">{title}</h1>
+        <p className="t-body-large muted">{intro}</p>
+        <nav className="chip-row" aria-label={t.feed.categories}>
+          <Link className="chip" to={paths.feed(lang, city.slug)} aria-current={!category ? 'page' : undefined}>
+            {signedIn ? t.feed.forYou : t.feed.all}
+          </Link>
+          {catalog.categories.map((c) => (
+            <Link
+              key={c.id}
+              className="chip"
+              to={paths.category(lang, city.slug, c.slug)}
+              aria-current={category?.id === c.id && !district ? 'page' : undefined}
+            >
+              {c.name}
+            </Link>
+          ))}
+        </nav>
+      </div>
 
-      {category ? (
-        districts.length > 0 && (
-          <nav className="filters" aria-label={t('filterDistricts')}>
-            {chip('all', `${base}/${category.slug}`, t('allDistricts'), !district)}
-            {districts.map((d) => chip(d.id, `${base}/${category.slug}/${d.slug}`, d.name, district?.id === d.id))}
-          </nav>
-        )
+      {feed.loading && !feed.data ? (
+        <Loading label={t.common.loading} />
+      ) : feed.error ? (
+        <ErrorState error={feed.error} onRetry={feed.reload} />
+      ) : empty ? (
+        <EmptyFeed citySlug={city.slug} />
       ) : (
-        <nav className="filters" aria-label={t('filterCategories')}>
-          {chip('all', base, personalized ? t('chipForYou') : t('filterAll'), true)}
-          {cat?.categories.map((c) => chip(c.id, `${base}/${c.slug}`, c.name, false))}
+        <FeedGrid
+          items={items}
+          onSavedChange={(eventId, saved) =>
+            feed.setData((prev) => ({
+              ...prev!,
+              items: prev!.items.map((i) =>
+                i.event_id === eventId
+                  ? { ...i, viewer: { participation_status: null, waitlist_position: null, ...i.viewer, is_saved: saved } }
+                  : i,
+              ),
+            }))
+          }
+        />
+      )}
+
+      {feed.data && feed.data.pagination.total_pages > 1 && (
+        <nav className="pagination" aria-label={t.common.page(page, feed.data.pagination.total_pages)}>
+          <Button variant="outlined" small disabled={!feed.data.pagination.has_previous} onClick={() => goPage(page - 1)}>
+            {t.common.prev}
+          </Button>
+          <span className="t-body-medium muted">{t.common.page(page, feed.data.pagination.total_pages)}</span>
+          <Button variant="outlined" small disabled={!feed.data.pagination.has_next} onClick={() => goPage(page + 1)}>
+            {t.common.next}
+          </Button>
         </nav>
       )}
 
-      {(catalogs.status === 'loading' || feed.status === 'loading') && <SkeletonCards />}
-      {feed.status === 'error' && <ErrorState error={feed.error} title={t('feedErrorTitle')} onRetry={feed.reload} />}
-      {isEmpty && (
-        <StateView illustration="empty" title={t('emptyTitle')} text={category ? t('emptyCategoryText', { category: category.name }) : t('emptyFeedText')}>
-          <button type="button" className="btn btn--primary btn--block" onClick={onCreate}>
-            {t('createEvent')}
-          </button>
-        </StateView>
-      )}
-      {feed.status === 'success' && items.length > 0 && (
-        <>
-          <div className="cards">
-            {items.map((e) => (
-              <EventCard key={e.event_id} event={e} />
+      {category && districts.length > 0 && (
+        <section className="stack-12" aria-labelledby="districts-head">
+          <h2 id="districts-head" className="t-title-medium">
+            {t.feed.districts}
+          </h2>
+          <div className="chip-row">
+            {districts.map((d) => (
+              <Link
+                key={d.id}
+                className="chip"
+                to={paths.category(lang, city.slug, category.slug, d.slug)}
+                aria-current={district?.id === d.id ? 'page' : undefined}
+              >
+                {category.name} · {d.name}
+              </Link>
             ))}
           </div>
-          <Pager data={feed.data.pagination} onPage={(p) => navigate(p === 1 ? pathname : `${pathname}?page=${p}`)} />
-        </>
+        </section>
       )}
-      {neighbours.length > 0 && (
-        <nav className="neighbours" aria-label={category ? t('filterCategories') : t('filterDistricts')}>
-          {neighbours.map((n) => chip(n.key, n.to, n.label, false))}
-        </nav>
-      )}
+    </>
+  );
+}
+
+function FeedGrid({ items, onSavedChange }: { items: FeedItem[]; onSavedChange: (eventId: string, saved: boolean) => void }) {
+  const { t, lang } = useI18n();
+  const { signedIn } = useAuth();
+  const { navigate, location } = useRouter();
+  const toast = useToast();
+
+  const toggleSave = async (item: FeedItem) => {
+    if (!signedIn) {
+      navigate(paths.signIn(lang, location.pathname + location.search));
+      return;
+    }
+    const saved = !!item.viewer?.is_saved;
+    try {
+      if (saved) await api.unsaveEvent(item.event_id);
+      else await api.saveEvent(item.event_id);
+      onSavedChange(item.event_id, !saved);
+    } catch {
+      toast(t.errors.generic);
+    }
+  };
+
+  return (
+    <div className="event-grid">
+      {items.map((item) => (
+        <EventCard
+          key={item.event_id}
+          data={{
+            eventId: item.event_id,
+            href: paths.event(lang, item.event_id),
+            title: item.title,
+            startAt: item.start_at,
+            cover: item.cover,
+            locationLabel: [item.district?.name, item.location_label].filter(Boolean).join(' · '),
+            joined: item.joined_count,
+            capacity: item.capacity,
+            restrictionLabel: item.restriction_label,
+          }}
+          stubStatus={stubStatusForFeed(item, t)}
+          saved={signedIn ? !!item.viewer?.is_saved : false}
+          onToggleSave={() => toggleSave(item)}
+        />
+      ))}
     </div>
+  );
+}
+
+function EmptyFeed({ citySlug }: { citySlug: string }) {
+  const { t, lang } = useI18n();
+  const openHandoff = useHandoff();
+  const { signedIn } = useAuth();
+  const { navigate, location } = useRouter();
+  return (
+    <StateView illustration={<EmptyIllustration />} title={t.feed.emptyTitle} text={t.feed.emptyText}>
+      <div className="row-8" style={{ justifyContent: 'center' }}>
+        <Link className="btn btn--outlined" to={paths.feed(lang, citySlug)}>
+          {t.common.toFeed}
+        </Link>
+        <Button
+          icon="plus"
+          onClick={() =>
+            signedIn
+              ? openHandoff({ kind: 'create' })
+              : navigate(paths.signIn(lang, location.pathname, { handoff: 'create' }))
+          }
+        >
+          {t.feed.createInApp}
+        </Button>
+      </div>
+    </StateView>
   );
 }

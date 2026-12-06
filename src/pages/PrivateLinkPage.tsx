@@ -1,91 +1,112 @@
-// Private link (BRQ-12 S3, A9–A11). URL: /{lang}/i/{token}
-// A guest sees only title, date, time, organizer name and the "Private" label (R3, AC8).
-// A signed-in user redeems the link and goes to the event page (member view, A10).
 import { useEffect } from 'react';
-import { ApiError } from '../api/client';
-import { previewPrivateLink, redeemPrivateLink } from '../api/endpoints';
-import type { PrivatePreview, PrivateRedeem } from '../api/types';
+import { isApiError } from '../api/client';
+import { api } from '../api/endpoints';
 import { useAuth } from '../auth/AuthContext';
+import { ErrorState } from '../components/ErrorState';
+import { useHandoff } from '../components/Handoff';
 import { Icon } from '../components/Icon';
-import { Chip, ErrorState, StateView } from '../components/ui';
-import { Callout } from './EventPage';
+import { Button, ButtonLink, Loading, InviteInvalidIllustration, StateView, StatusLabel } from '../components/ui';
 import { useI18n } from '../i18n';
-import { config } from '../lib/config';
-import { useMeta, useQuery } from '../lib/hooks';
-import { markPrivatePage, setHttpStatus } from '../lib/ssr';
-import { SkeletonPage } from '../components/Feedback';
-import { Link, navigate, useLocation } from '../lib/router';
+import { useCatalog } from '../lib/catalog';
+import { useDocumentMeta } from '../lib/meta';
+import { paths } from '../lib/paths';
+import { useRouter } from '../lib/router';
+import { useAsync } from '../lib/useAsync';
 
+/**
+ * Private link (BRQ-12 S3, A9, A10, A11). A guest sees only title, date and time, the
+ * Organizer's name and the "Private" label; a signed-in user redeems the link and opens the event.
+ * The page is never indexed (R4).
+ */
 export function PrivateLinkPage({ token }: { token: string }) {
-  const { t, path, longDate, time, lang } = useI18n();
+  const { t, lang } = useI18n();
   const { signedIn } = useAuth();
-  const { pathname } = useLocation();
+  useDocumentMeta({ title: t.privateLink.pageTitle, noindex: true, lang });
+  return signedIn ? <Redeem token={token} /> : <Preview token={token} />;
+}
 
-  const result = useQuery<PrivatePreview | PrivateRedeem>(`private:${lang}:${token}:${signedIn ? 'u' : 'g'}`, () =>
-    signedIn ? redeemPrivateLink(token) : previewPrivateLink(token),
-  );
+function Redeem({ token }: { token: string }) {
+  const { t, lang } = useI18n();
+  const { navigate } = useRouter();
+  const state = useAsync(() => api.redeemPrivateLink(token), [token]);
 
-  markPrivatePage(); // never cached in a shared cache
-  useMeta({ title: t('privateTitle'), noindex: true }); // R4
-
-  const data = result.data;
   useEffect(() => {
-    if (data && data.state === 'accepted') navigate(path(`/e/${data.event.event_id}`), { replace: true });
-  }, [data, path]);
-
-  if (result.status === 'loading' || data?.state === 'accepted') return <SkeletonPage />;
-
-  if (result.status === 'error') {
-    const status = result.error instanceof ApiError ? result.error.status : -1;
-    if (status === 410 || status === 404) {
-      setHttpStatus(410); // AC9, AC14: HTTP 410 and no event data
-      // A9: revoked, regenerated, expired, used up or started — no event data.
-      return (
-        <StateView illustration="invite_invalid" title={t('privateInvalidTitle')} text={t('inviteInvalidText')}>
-          <Link className="btn btn--primary btn--block" to={path(`/${config.defaultCity}`)}>
-            {t('toEvents')}
-          </Link>
-        </StateView>
-      );
+    if (state.data?.state === 'accepted') {
+      navigate(paths.event(lang, state.data.event.event_id), { replace: true });
     }
-    return <ErrorState error={result.error} onRetry={result.reload} />;
-  }
+  }, [state.data, lang, navigate]);
 
-  if (!data) return null;
+  if (state.loading || state.data?.state === 'accepted') return <Loading label={t.privateLink.opening} />;
+  if (state.error) return <LinkError error={state.error} onRetry={state.reload} />;
+  return <CancelledView title={state.data!.title} />;
+}
 
-  if (data.state === 'cancelled') {
-    // A11: title only.
-    return (
-      <div className="content content--narrow">
-        <h1 className="t-headline">{data.title}</h1>
-        <Callout icon="close" tone="error" title={t('eventCancelled')} text={t('privateCancelledText')} />
+function Preview({ token }: { token: string }) {
+  const { t, lang, fmt } = useI18n();
+  const openHandoff = useHandoff();
+  const state = useAsync(() => api.previewPrivateLink(token), [token, lang]);
+
+  if (state.loading) return <Loading label={t.common.loading} />;
+  if (state.error) return <LinkError error={state.error} onRetry={state.reload} />;
+  const preview = state.data!;
+  if (preview.state === 'cancelled') return <CancelledView title={preview.title} />;
+
+  return (
+    <section className="stack-24 page__content--narrow" style={{ alignSelf: 'center', width: '100%' }}>
+      <h1 className="t-headline-large">{preview.title}</h1>
+      <div className="row-8">
+        <StatusLabel tone="info" icon="lock">
+          {t.privateLink.privateLabel}
+        </StatusLabel>
       </div>
+      <p className="t-title-medium">
+        {fmt.dateOnly(preview.start_date)} · {fmt.time(preview.start_at)}
+      </p>
+      <p className="t-body-large">{t.privateLink.organizer(preview.organizer_display_name)}</p>
+      <p className="t-body-small muted">{t.privateLink.hiddenInfo}</p>
+      <div className="row-8">
+        <ButtonLink to={paths.signIn(lang, paths.privateLink(lang, token))}>{t.privateLink.signInToJoin}</ButtonLink>
+        <Button variant="outlined" onClick={() => openHandoff({ kind: 'other', path: `i/${token}` })}>
+          {t.event.openInApp}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+function CancelledView({ title }: { title: string }) {
+  const { t, lang } = useI18n();
+  const { defaultCity } = useCatalog();
+  return (
+    <StateView
+      illustration={
+        <span className="dialog__icon">
+          <Icon name="x" size={28} />
+        </span>
+      }
+      title={t.privateLink.cancelledTitle}
+      text={`«${title}»`}
+    >
+      <ButtonLink block to={paths.feed(lang, defaultCity?.slug ?? 'almaty')}>
+        {t.common.toEvents}
+      </ButtonLink>
+    </StateView>
+  );
+}
+
+function LinkError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const { t, lang } = useI18n();
+  const { defaultCity } = useCatalog();
+  // A9: revoked, regenerated, expired, use limit reached or the event has started (410).
+  // A malformed or truncated token (422 VALIDATION_FAILED) is the same dead invitation for the visitor.
+  if (isApiError(error) && (error.status === 410 || error.status === 404 || error.status === 422)) {
+    return (
+      <StateView illustration={<InviteInvalidIllustration />} title={t.privateLink.invalidTitle} text={t.privateLink.invalidText}>
+        <ButtonLink block to={paths.feed(lang, defaultCity?.slug ?? 'almaty')}>
+          {t.common.toEvents}
+        </ButtonLink>
+      </StateView>
     );
   }
-
-  // Figma «Приватная ссылка · гость»: title, «Приватная», date, author, hint, two buttons.
-  return (
-    <div className="content content--narrow">
-      <h1 className="t-headline">{data.title}</h1>
-      <div className="chips">
-        <Chip tone="info">
-          <Icon name="info" size={18} />
-          {t('privateLabel2')}
-        </Chip>
-      </div>
-      <p className="event__date">
-        {longDate(data.start_at)} · {time(data.start_at)}
-      </p>
-      <p className="t-body-l">{t('privateAuthor', { name: data.organizer_display_name })}</p>
-      <p className="t-body-m muted">{t('privateHidden2')}</p>
-      <div className="btn-row">
-        <Link className="btn btn--primary" to={`${path('/sign-in')}?next=${encodeURIComponent(pathname)}`}>
-          {t('signInAndJoin')}
-        </Link>
-        <a className="btn btn--outline" href={`${config.deepLinkBase}invite/${encodeURIComponent(token)}`}>
-          {t('openInApp')}
-        </a>
-      </div>
-    </div>
-  );
+  return <ErrorState error={error} onRetry={onRetry} />;
 }

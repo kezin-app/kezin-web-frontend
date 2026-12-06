@@ -1,43 +1,40 @@
-// Types copied from the backend contract: kezin-back/docs/api/openapi.yaml.
-// Only the fields the website uses are listed.
+// Types of the kezin-back API (/v1), taken from the backend schemas (app/modules/*/api/schemas.py)
+// and the shared contract openapi.yaml. Only the fields the web uses are listed.
 
-export type Lang = 'ru' | 'kk' | 'en';
+export type Uuid = string;
+export type IsoDateTime = string;
 
-export interface Media {
-  media_id: string;
-  url: string;
-  alt_text: string | null;
-  width: number;
-  height: number;
-}
-
-export interface Ref {
-  id: string;
-  name: string;
-}
-
-export interface Pagination {
+export type Pagination = {
   page: number;
   limit: number;
   total_items: number;
   total_pages: number;
   has_next: boolean;
   has_previous: boolean;
-}
+};
 
-export interface Page<T> {
-  items: T[];
-  pagination: Pagination;
-}
+export type Page<T> = { items: T[]; pagination: Pagination };
+
+export type Media = {
+  media_id: Uuid;
+  url: string;
+  alt_text: string | null;
+  width: number;
+  height: number;
+};
+
+export type Ref = { id: Uuid; name: string };
+export type GeoPoint = { lat: number; lng: number };
 
 export type EventState = 'draft' | 'under_review' | 'published' | 'hidden' | 'cancelled' | 'completed';
 export type EventType = 'public' | 'private';
+export type EventLanguage = 'ru' | 'kk' | 'en' | 'other';
 export type ParticipationStatus = 'going' | 'pending' | 'declined' | 'expired' | 'cancelled' | 'left';
 export type JoinAvailability = 'join' | 'request' | 'join_waitlist' | 'restriction_not_met' | 'member' | 'unavailable';
 
-export interface OrganizerSummary {
+export type OrganizerSummary = {
   person: {
-    user_id: string;
+    user_id: Uuid;
     display_name: string;
     avatar: Media | null;
     is_deleted: boolean;
@@ -48,15 +45,89 @@ export interface OrganizerSummary {
   attendance_rate_percent: number | null;
   cancellations_90d: number | null;
   force_majeure_cancellations_90d: number | null;
-}
+};
 
-export interface EventCard {
-  event_id: string;
+export type Viewer = {
+  is_saved: boolean;
+  participation_status: ParticipationStatus | null;
+  waitlist_position: number | null;
+  join_availability?: JoinAvailability;
+};
+
+export type PlaceHours = {
+  date: string;
+  is_closed: boolean;
+  intervals: { opens: string; closes: string }[];
+  access_note: string | null;
+  availability: 'open' | 'closed' | 'closed_for_season' | 'unknown';
+  checked_at: string | null;
+};
+
+export type EventLocation = {
+  address: { text: string; point: GeoPoint };
+  city: Ref;
+  district: Ref | null;
+  place: {
+    place_id: Uuid;
+    name: string;
+    kind: 'nature' | 'venue';
+    kind_label: string;
+    cover: Media | null;
+    hours: PlaceHours | null;
+  } | null;
+};
+
+export type EventRestriction = {
+  age_min: number | null;
+  age_max: number | null;
+  gender: 'female' | 'male' | null;
+  justification: string;
+  label: string;
+  justification_text: string;
+};
+
+export type EventDetail = {
+  event_id: Uuid;
+  audience: 'guest' | 'public' | 'member' | 'restricted' | 'organizer';
   type: EventType;
   state: EventState;
   title: string;
-  start_at: string;
-  end_at: string;
+  description?: string | null;
+  /** Absent in the restricted view of a Private Event (backend EventRestrictedView, BRQ-12 R3). */
+  category?: Ref;
+  languages?: EventLanguage[];
+  start_at: IsoDateTime;
+  end_at: IsoDateTime;
+  location?: EventLocation | null;
+  meeting_point?: { address: { text: string; point: GeoPoint }; note: string | null } | null;
+  capacity?: number;
+  joined_count?: number;
+  seats_left?: number;
+  is_full?: boolean;
+  join_policy?: 'open' | 'approval';
+  restriction?: EventRestriction | null;
+  attributes?: {
+    skill_level: 'any' | 'beginner' | 'intermediate' | 'advanced' | null;
+    equipment: string | null;
+    cost_outside: { amount_kzt: number; covers: string; how_paid: string | null } | null;
+  } | null;
+  photos?: Media[];
+  organizer: OrganizerSummary;
+  cancellation?: {
+    cancelled_at: IsoDateTime;
+    reason_code: string;
+    reason_label: string;
+  } | null;
+  viewer?: Viewer;
+};
+
+export type FeedItem = {
+  event_id: Uuid;
+  type: EventType;
+  state: EventState;
+  title: string;
+  start_at: IsoDateTime;
+  end_at: IsoDateTime;
   time_group: 'today' | 'tomorrow' | 'this_weekend' | 'later';
   cover: Media | null;
   category: Ref;
@@ -69,225 +140,59 @@ export interface EventCard {
   is_full: boolean;
   restriction_label: string | null;
   organizer: OrganizerSummary;
-  viewer?: {
-    is_saved: boolean;
-    participation_status: ParticipationStatus | null;
-    waitlist_position: number | null;
-  };
-}
+  viewer?: Viewer;
+};
 
-export interface Address {
-  text: string;
-  point: { lat: number; lng: number };
-}
+export type City = { id: Uuid; slug: string; name: string; is_default: boolean; center: GeoPoint };
+export type District = { id: Uuid; city_id: Uuid; slug: string; name: string; center: GeoPoint };
+export type Category = { id: Uuid; slug: string; name: string; position: number };
 
-export interface EventRestriction {
-  age_min: number | null;
-  age_max: number | null;
-  gender: 'female' | 'male' | null;
-  justification: string;
-  label: string;
-  justification_text: string;
-}
-
-export interface EventViewer {
-  is_saved: boolean;
-  participation_status: ParticipationStatus | null;
-  waitlist_position: number | null;
-  join_availability: JoinAvailability;
-}
-
-/** Full event page (audience guest / public / member / organizer). */
-export interface EventFull {
-  event_id: string;
-  audience: 'guest' | 'public' | 'member' | 'organizer';
-  type: EventType;
-  state: EventState;
-  title: string;
-  description: string;
-  category: Ref;
-  languages: string[];
-  start_at: string;
-  end_at: string;
-  location: {
-    address: Address;
-    city: Ref;
-    district: Ref | null;
-    place: { place_id: string; name: string; kind_label: string } | null;
-  };
-  meeting_point: { address: Address; note: string | null } | null;
-  capacity: number;
-  joined_count: number;
-  seats_left: number;
-  is_full: boolean;
-  join_policy: 'open' | 'approval';
-  restriction: EventRestriction | null;
-  attributes: {
-    skill_level: 'any' | 'beginner' | 'intermediate' | 'advanced' | null;
-    equipment: string | null;
-    cost_outside: { amount_kzt: number; covers: string; how_paid: string | null } | null;
-  } | null;
-  photos: Media[];
-  organizer: OrganizerSummary;
-  cancellation: { cancelled_at: string; reason_code: string; reason_label: string } | null;
-  viewer?: EventViewer;
-}
-
-/** Private event seen by a signed-in non-member. */
-export interface EventRestricted {
-  event_id: string;
-  audience: 'restricted';
-  type: EventType;
-  state: EventState;
-  title: string;
-  start_at: string;
-  end_at: string;
-  organizer: OrganizerSummary;
-  viewer?: EventViewer;
-}
-
-export type EventPage = EventFull | EventRestricted;
-
-export interface Category {
-  id: string;
-  slug: string;
-  name: string;
-  position: number;
-}
-
-export interface City {
-  id: string;
-  slug: string;
-  name: string;
-  is_default: boolean;
-  center: { lat: number; lng: number };
-}
-
-export interface District {
-  id: string;
-  city_id: string;
-  slug: string;
-  name: string;
-  center: { lat: number; lng: number };
-}
-
-export interface PlanItem {
-  event: {
-    event_id: string;
-    title: string;
-    type: EventType;
-    state: EventState;
-    start_at: string;
-    end_at: string;
-  };
-  cover: Media | null;
-  place_name: string | null;
-  role: 'participant' | 'organizer';
-  participation_status: 'going' | 'waitlisted' | 'pending' | 'attended' | 'missed' | 'unrecorded' | null;
-  waitlist_position: number | null;
-  next_action: 'none' | 'confirm_attendance' | 'show_qr' | 'scan_qr' | 'check_off';
-  cancellation_reason: string | null;
-  chat: { chat_id: string; unread_count: number | null; read_only: boolean } | null;
-}
-
-export interface NotificationItem {
-  notification_id: string;
-  type: string;
-  title: string;
-  message: string;
-  event_title: string | null;
-  target: {
-    type: 'event' | 'event_requests' | 'chat' | 'request' | 'decision' | 'attendance_check_off' | 'settings' | 'notification_settings' | 'none';
-    event_id: string | null;
-    chat_id: string | null;
-    request_id: string | null;
-    decision_id: string | null;
-  };
-  created_at: string;
-  is_read: boolean;
-  counts_in_badge: boolean;
-}
-
-export interface Me {
-  user_id: string;
-  status: string;
-  display_name: string;
-  avatar: Media | null;
-  settings: {
-    interface_language: 'system' | Lang;
-    effective_language: Lang;
-    feed_mode: 'personalized' | 'non_personalized';
-  };
-  risk_acknowledgments?: { participant: RiskAck; organizer: RiskAck };
-}
-
-export interface OwnProfile {
-  user_id: string;
-  display_name: string;
-  avatar: Media | null;
-  cover: Media | null;
-  interests: Ref[];
-  spoken_languages: string[];
-  city: Ref | null;
-  months_on_platform: number;
-  stats: {
-    events_created: number;
-    events_attended: number;
-    reputation: {
-      events_held: number;
-      attendance_rate_percent: number | null;
-      cancellations_90d: number;
-      force_majeure_cancellations_90d: number;
-    };
-  };
-}
-
-export interface Tokens {
+export type Tokens = {
   access_token: string;
   refresh_token: string;
-  token_type: string;
-  access_expires_at: string;
-  refresh_expires_at: string;
-}
+  token_type: 'bearer';
+  access_expires_at: IsoDateTime;
+  refresh_expires_at: IsoDateTime;
+};
 
-export interface SmsCodeRequested {
-  otp_request_id: string;
+export type AccountRestriction = {
+  status: 'suspended' | 'banned';
+  blocked_until: IsoDateTime | null;
+  status_reason: string;
+  appeal_case_id: Uuid | null;
+} | null;
+
+export type SmsCodeResponse = {
+  otp_request_id: Uuid;
   code_length: number;
-  expires_at: string;
-  resend_available_at: string;
-}
+  expires_at: IsoDateTime;
+  resend_available_at: IsoDateTime;
+};
 
-export type SmsVerifyResult =
-  | { outcome: 'signed_in'; user_id: string; tokens: Tokens; consent_required: boolean }
-  | { outcome: 'registration_required'; registration_token: string; registration_expires_at: string }
-  | { outcome: 'link_confirmation_required' };
+export type VerifyResponse =
+  | {
+      outcome: 'signed_in';
+      user_id: Uuid;
+      tokens: Tokens;
+      consent_required: boolean;
+      session_scope: 'full' | 'account_restricted';
+      account_restriction: AccountRestriction;
+    }
+  | {
+      outcome: 'registration_required';
+      registration_token: string;
+      registration_expires_at: IsoDateTime;
+      identity_kind: 'phone' | 'apple' | 'google';
+    };
 
-export type PrivatePreview =
-  | { state: 'active'; title: string; start_date: string; start_at: string; organizer_display_name: string; is_private: boolean }
-  | { state: 'cancelled'; title: string; is_private: boolean };
+export type RefreshResponse = {
+  tokens: Tokens;
+  consent_required: boolean;
+  session_scope: 'full' | 'account_restricted';
+  account_restriction: AccountRestriction;
+};
 
-export type PrivateRedeem =
-  | { state: 'accepted'; event: PlanItem['event']; already_member: boolean }
-  | { state: 'cancelled'; title: string; is_private: boolean };
-
-export interface JoinResult {
-  event_id: string;
-  relation: 'none' | 'pending' | 'waitlisted' | 'going' | 'organizer';
-  status: ParticipationStatus | null;
-  join_mode: 'instant' | 'request';
-  waitlist: { position: number } | null;
-}
-
-/** Unified error envelope of kezin-back. */
-export interface ApiErrorBody {
-  message: string;
-  code: number;
-  details: { error_code: string; status_code: number; offer?: string | null };
-}
-
-// ---- added for the full BRQ-12 scope ---------------------------------------
-
-export type DocumentType =
+export type LegalDocumentType =
   | 'terms_of_service'
   | 'privacy_policy'
   | 'personal_data_consent'
@@ -297,73 +202,173 @@ export type DocumentType =
   | 'organizer_terms'
   | 'moderation_policy';
 
-export interface DocumentRef {
-  document_type: DocumentType;
-  version: string;
-}
+export type DocumentVersion = { document_type: LegalDocumentType; version: string };
 
-export interface LegalDocItem {
-  document_id: string;
-  document_type: DocumentType;
-  language: Lang;
+export type LegalDocument = {
+  document_id: Uuid;
+  document_type: LegalDocumentType;
+  language: 'ru' | 'kk' | 'en';
   version: string;
   status: 'announced' | 'effective' | 'superseded';
   title: string;
-  effective_at: string;
+  effective_at: IsoDateTime;
   is_authoritative: boolean;
-}
+};
 
-export interface LegalDoc extends LegalDocItem {
-  summary: string;
-  body: string;
-  prevailing_language: string;
-  translations: { language: Lang; document_id: string; is_authoritative: boolean }[];
-  operator: { name: string; contact_email: string };
-}
+export type Me = {
+  user_id: Uuid;
+  status: 'active' | 'suspended' | 'banned' | 'deletion_requested' | 'deleted';
+  display_name: string;
+  avatar: Media | null;
+  phone: string | null;
+  phone_verified: boolean;
+  settings: {
+    interface_language: 'system' | 'ru' | 'kk' | 'en';
+    effective_language: 'ru' | 'kk' | 'en';
+    feed_mode: 'personalized' | 'non_personalized';
+  };
+  risk_acknowledgments: {
+    participant: { is_current: boolean; required_documents: DocumentVersion[] };
+    organizer: { is_current: boolean; required_documents: DocumentVersion[] };
+  };
+  is_commercial: boolean;
+  created_at: IsoDateTime;
+};
 
-export interface AppConfig {
-  version_gate: { platform: 'web'; latest_version: string; minimum_version: string; update: 'none' | 'optional' | 'mandatory'; store_url: string | null };
+export type OwnProfile = {
+  user_id: Uuid;
+  display_name: string;
+  avatar: Media | null;
+  cover: Media | null;
+  interests: Ref[];
+  spoken_languages: EventLanguage[];
+  city: Ref;
+  months_on_platform: number;
+  commercial: { is_commercial: boolean; set_by: string | null };
+  gender: 'female' | 'male' | null;
+  stats: {
+    events_created: number;
+    events_attended: number;
+    reputation: {
+      events_held: number;
+      attendance_rate_percent: number | null;
+      cancellations_90d: number;
+      force_majeure_cancellations_90d: number;
+    } | null;
+  };
+  reliability: {
+    percent: number | null;
+    confirmations_counted: number;
+    restriction: { since: IsoDateTime; reason: string; decision_id: Uuid; appeal_status: string | null } | null;
+  };
+};
+
+export type MyParticipation = {
+  event_id: Uuid;
+  relation: 'none' | 'pending' | 'waitlisted' | 'going' | 'organizer';
+  participation_id: Uuid | null;
+  status: ParticipationStatus | null;
+  join_mode: 'instant' | 'request';
+  waitlist: { waitlist_entry_id: Uuid; position: number; joined_at: IsoDateTime } | null;
+};
+
+export type PlanItem = {
+  event: {
+    event_id: Uuid;
+    title: string;
+    type: EventType;
+    state: EventState;
+    start_at: IsoDateTime;
+    end_at: IsoDateTime;
+  };
+  cover: Media | null;
+  place_name: string | null;
+  role: 'participant' | 'organizer';
+  participation_status: 'going' | 'waitlisted' | 'pending' | 'attended' | 'missed' | 'unrecorded' | null;
+  waitlist_position: number | null;
+  organizer_check_off: 'check_off_open' | 'recorded' | 'not_recorded' | null;
+  next_action: 'none' | 'confirm_attendance' | 'show_qr' | 'scan_qr' | 'check_off';
+  cancellation_reason: string | null;
+  chat: { chat_id: Uuid; unread_count: number | null; read_only: boolean } | null;
+};
+
+export type NotificationTargetType =
+  | 'event'
+  | 'event_requests'
+  | 'chat'
+  | 'request'
+  | 'decision'
+  | 'attendance_check_off'
+  | 'settings'
+  | 'notification_settings'
+  | 'none';
+
+export type NotificationItem = {
+  notification_id: Uuid;
+  type: string;
+  title: string;
+  message: string;
+  event_title: string | null;
+  target: {
+    type: NotificationTargetType;
+    event_id: Uuid | null;
+    chat_id: Uuid | null;
+    request_id: Uuid | null;
+    decision_id: Uuid | null;
+  };
+  created_at: IsoDateTime;
+  is_read: boolean;
+  counts_in_badge: boolean;
+};
+
+export type PrivateLinkPreview =
+  | {
+      state: 'active';
+      title: string;
+      start_date: string;
+      start_at: IsoDateTime;
+      organizer_display_name: string;
+      is_private: true;
+    }
+  | { state: 'cancelled'; title: string; is_private: true };
+
+export type PrivateLinkRedeem =
+  | {
+      state: 'accepted';
+      event: { event_id: Uuid; title: string; type: EventType; state: EventState; start_at: IsoDateTime; end_at: IsoDateTime };
+      already_member: boolean;
+    }
+  | { state: 'cancelled'; title: string; is_private: true };
+
+export type AppConfig = {
+  version_gate: { store_url: string | null } | null;
   map: {
     tile_url_template: string;
     attribution_text: string;
     attribution_url: string;
-    min_zoom: number;
-    max_zoom: number;
-    default_center: { lat: number; lng: number };
+    default_center: GeoPoint;
   };
-  limits: { minimum_age_years: number; display_name_min_length: number; display_name_max_length: number; report_description_min_length: number; report_description_max_length: number };
-  maintenance: { starts_at: string; ends_at: string; is_active: boolean } | null;
-}
+  limits: {
+    otp_code_length: number;
+    otp_resend_seconds: number;
+    minimum_age_years: number;
+    display_name_min_length: number;
+    display_name_max_length: number;
+  };
+  maintenance: { starts_at: IsoDateTime; ends_at: IsoDateTime; is_active: boolean } | null;
+};
 
-export interface ReportCategory {
-  code: string;
-  label: string;
-  shows_emergency_hint: boolean;
-}
-
-export interface GuestComplaint {
-  email: string;
-  target_type: 'event' | 'platform';
-  event_id: string | null;
-  category: string;
-  description: string;
-  happened_offline: boolean;
-  offline_date: string | null;
-}
-
-export interface RegistrationBody {
-  registration_token: string;
-  consents: { c1_granted: boolean; c5_granted: boolean; documents: DocumentRef[] };
-  date_of_birth: string;
-  display_name: string;
-  interest_ids: string[];
-  city_id: string;
-  device: { platform: 'web'; device_label: string | null };
-}
-
-export interface RiskAck {
-  is_current: boolean;
-  required_documents: DocumentRef[];
-}
-
-export type AnalyticsName = 'screen_view' | 'event_view' | 'join' | 'confirm' | 'report' | 'share_opened';
+export type ErrorEnvelope = {
+  message: string;
+  code: number;
+  details: {
+    type: 'snackbar' | 'banner' | 'inline' | 'alert' | 'full_screen' | 'silent';
+    status_code: number;
+    error_code: string;
+    field_errors?: { field_name: string; message: string }[] | null;
+    retry_at?: IsoDateTime | null;
+    blocked_until?: IsoDateTime | null;
+    offer?: 'join_waitlist' | 'sign_in_with_provider' | 'open_settings' | 'update_app' | null;
+    attempts_left?: number | null;
+  };
+};

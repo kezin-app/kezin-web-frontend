@@ -1,74 +1,126 @@
-// A very small router on top of the browser History API, also usable on the server.
-// Enough for this site's URL patterns (BRQ-12 4.3); no extra library needed.
-import { useEffect, useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from 'react';
-import { getRenderState, isServer } from './ssr';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type AnchorHTMLAttributes,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 
-function subscribe(onChange: () => void) {
-  window.addEventListener('popstate', onChange);
-  window.addEventListener('kezin:navigate', onChange);
-  return () => {
-    window.removeEventListener('popstate', onChange);
-    window.removeEventListener('kezin:navigate', onChange);
-  };
+/**
+ * A small History-API router. The site has a handful of URL patterns, so a full routing
+ * library is not needed: patterns like `/:lang/e/:eventId` are matched in App.tsx.
+ */
+
+type Location = { pathname: string; search: string };
+
+type RouterValue = {
+  location: Location;
+  navigate: (to: string, options?: { replace?: boolean }) => void;
+};
+
+const RouterContext = createContext<RouterValue | null>(null);
+
+function readLocation(): Location {
+  return { pathname: window.location.pathname, search: window.location.search };
 }
 
-const getHref = () => window.location.pathname + window.location.search;
-// During hydration React asks for the "server" value: in the browser it is the current address.
-const getServerHref = () => (isServer ? getRenderState().href : getHref());
+export function RouterProvider({ children }: { children: ReactNode }) {
+  const [location, setLocation] = useState<Location>(readLocation);
 
-/** Current path + query, re-renders on navigation. */
-export function useLocation(): { pathname: string; search: URLSearchParams; href: string } {
-  const href = useSyncExternalStore(subscribe, getHref, getServerHref);
-  const url = new URL(href, 'http://local');
-  return { pathname: url.pathname, search: url.searchParams, href };
+  useEffect(() => {
+    const onPop = () => setLocation(readLocation());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
+    const current = window.location.pathname + window.location.search;
+    if (to === current) return;
+    if (options?.replace) window.history.replaceState(null, '', to);
+    else window.history.pushState(null, '', to);
+    setLocation(readLocation());
+    if (!options?.replace) window.scrollTo(0, 0);
+  }, []);
+
+  const value = useMemo(() => ({ location, navigate }), [location, navigate]);
+  return <RouterContext.Provider value={value}>{children}</RouterContext.Provider>;
 }
 
-export function navigate(to: string, opts: { replace?: boolean } = {}): void {
-  if (isServer) {
-    getRenderState().redirect ??= to;
-    return;
-  }
-  if (to === getHref()) return;
-  if (opts.replace) window.history.replaceState(null, '', to);
-  else window.history.pushState(null, '', to);
-  window.dispatchEvent(new Event('kezin:navigate'));
-  if (!opts.replace) window.scrollTo(0, 0);
+export function useRouter(): RouterValue {
+  const value = useContext(RouterContext);
+  if (!value) throw new Error('useRouter must be used inside RouterProvider');
+  return value;
 }
 
-/** Matches "/:lang/e/:id" against "/ru/e/42" → { lang: 'ru', id: '42' }. */
+export function useSearchParams(): URLSearchParams {
+  const { location } = useRouter();
+  return useMemo(() => new URLSearchParams(location.search), [location.search]);
+}
+
+/** Matches `/:lang/e/:eventId` style patterns. Returns params or null. */
 export function matchPath(pattern: string, pathname: string): Record<string, string> | null {
-  const p = pattern.split('/').filter(Boolean);
-  const a = pathname.replace(/\/+$/, '').split('/').filter(Boolean);
-  if (p.length !== a.length) return null;
+  const patternParts = pattern.split('/').filter(Boolean);
+  const pathParts = pathname.split('/').filter(Boolean);
   const params: Record<string, string> = {};
-  for (let i = 0; i < p.length; i++) {
-    if (p[i].startsWith(':')) {
+  let i = 0;
+  for (; i < patternParts.length; i += 1) {
+    const part = patternParts[i];
+    const optional = part.endsWith('?');
+    const name = optional ? part.slice(1, -1) : part.slice(1);
+    const value = pathParts[i];
+    if (part.startsWith(':')) {
+      if (value === undefined) {
+        if (optional) continue;
+        return null;
+      }
       try {
-        params[p[i].slice(1)] = decodeURIComponent(a[i]);
+        params[name] = decodeURIComponent(value);
       } catch {
         return null;
       }
-    } else if (p[i] !== a[i]) return null;
+    } else if (part !== value) {
+      return null;
+    }
   }
+  if (pathParts.length > patternParts.length) return null;
   return params;
 }
 
 type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { to: string; replace?: boolean };
 
-export function Link({ to, replace, onClick, ...rest }: LinkProps) {
-  const handle = (e: MouseEvent<HTMLAnchorElement>) => {
-    onClick?.(e);
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    if (rest.target && rest.target !== '_self') return;
-    e.preventDefault();
+export function Link({ to, replace, onClick, children, ...rest }: LinkProps) {
+  const { navigate } = useRouter();
+  const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    onClick?.(event);
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      rest.target === '_blank'
+    ) {
+      return;
+    }
+    event.preventDefault();
     navigate(to, { replace });
   };
-  return <a href={to} onClick={handle} {...rest} />;
+  return (
+    <a href={to} onClick={handleClick} {...rest}>
+      {children}
+    </a>
+  );
 }
 
-/** Redirect: an HTTP 302 on the server, a history replace in the browser. */
 export function Redirect({ to }: { to: string }) {
-  if (isServer) getRenderState().redirect ??= to;
-  useEffect(() => navigate(to, { replace: true }), [to]);
+  const { navigate } = useRouter();
+  useEffect(() => {
+    navigate(to, { replace: true });
+  }, [navigate, to]);
   return null;
 }

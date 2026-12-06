@@ -1,98 +1,156 @@
-// Legal documents without sign-in (BRQ-14 S2): summary first, then the full text,
-// version and effective date; KZ/RU authoritative, the Kazakh text prevails (R4).
-// URLs: /{lang}/legal (list) · /{lang}/legal?type=privacy_policy · /{lang}/legal/{documentId}
-import { getLegalDocument, getLegalDocuments } from '../api/endpoints';
-import type { LegalDocItem } from '../api/types';
-import { SkeletonPage } from '../components/Feedback';
-import { ErrorState, StateView } from '../components/ui';
+import type { ReactNode } from 'react';
+import { isApiError } from '../api/client';
+import { api } from '../api/endpoints';
+import type { LegalDocumentType } from '../api/types';
+import { ErrorState, NotFoundState } from '../components/ErrorState';
+import { Loading } from '../components/ui';
 import { useI18n } from '../i18n';
-import { useMeta, useQuery } from '../lib/hooks';
-import { Link, useLocation } from '../lib/router';
-import { setHttpStatus } from '../lib/ssr';
-import { ApiError } from '../api/client';
+import { useDocumentMeta } from '../lib/meta';
+import { useAsync } from '../lib/useAsync';
 
-export function LegalPage({ documentId }: { documentId?: string }) {
-  const { lang, path } = useI18n();
-  const { search } = useLocation();
-  const type = search.get('type');
-  const list = useQuery(`legal:${lang}`, () => getLegalDocuments(lang));
-  const fromType = type ? list.data?.items.find((d) => d.document_type === type)?.document_id : undefined;
-  const id = documentId ?? fromType;
+const TYPES: LegalDocumentType[] = [
+  'terms_of_service',
+  'privacy_policy',
+  'personal_data_consent',
+  'consent_c2_location',
+  'consent_c5_marketing',
+  'community_rules',
+  'organizer_terms',
+  'moderation_policy',
+];
 
-  if (!id) {
-    if (type && list.status === 'success') setHttpStatus(404);
-    return <LegalList items={list.data?.items} loading={list.status === 'loading'} error={list.error} onRetry={list.reload} notFound={!!type && list.status === 'success'} />;
-  }
-  return <LegalDocument id={id} key={id} back={path('/legal')} />;
-}
-
-function LegalList({ items, loading, error, onRetry, notFound }: { items?: LegalDocItem[]; loading: boolean; error?: unknown; onRetry: () => void; notFound: boolean }) {
-  const { t, path } = useI18n();
-  useMeta({ title: t('legalTitle'), alternatePath: '/legal' });
-  if (notFound) return <StateView illustration="not_found" title={t('legalNotFoundTitle')} />;
-  if (loading) return <SkeletonPage />;
-  if (error) return <ErrorState error={error} onRetry={onRetry} />;
-  return (
-    <div className="page page--reading">
-      <h1 className="page-title">{t('legalTitle')}</h1>
-      <ul className="list-group">
-        {items?.map((d) => (
-          <li key={d.document_id}>
-            <Link className="list-item" to={path(`/legal/${d.document_id}`)}>
-              <span className="list-item__title">{d.title}</span>
-              <span className="list-item__meta">{d.version}</span>
-            </Link>
-          </li>
-        ))}
-      </ul>
-    </div>
+/** Current version of a legal document in the page language (GET /v1/legal-documents). */
+export function LegalPage({ type }: { type: string }) {
+  const { t, lang, fmt } = useI18n();
+  const valid = (TYPES as string[]).includes(type);
+  const state = useAsync(
+    async () => {
+      const list = await api.legalDocuments(lang, type);
+      const current = list.items.find((d) => d.status === 'effective') ?? list.items[0];
+      if (!current) return null;
+      return api.legalDocument(current.document_id);
+    },
+    [type, lang],
+    valid,
   );
-}
 
-function LegalDocument({ id, back }: { id: string; back: string }) {
-  const { t, date, path } = useI18n();
-  const doc = useQuery(`legal-doc:${id}`, () => getLegalDocument(id));
-  const notFound = doc.status === 'error' && doc.error instanceof ApiError && doc.error.status === 404;
-  if (notFound) setHttpStatus(404);
-  useMeta({ title: doc.data?.title ?? t('legalTitle'), noindex: notFound, alternatePath: doc.data ? `/legal/${id}` : undefined });
+  useDocumentMeta({
+    title: `${valid ? t.docs[type as LegalDocumentType] : t.docs.notFound} — Kezin`,
+    alternatePath: valid ? `/legal/${type}` : undefined,
+    noindex: !valid,
+    lang,
+  });
 
-  if (doc.status === 'loading') return <SkeletonPage />;
-  if (notFound) return <StateView illustration="not_found" title={t('legalNotFoundTitle')} />;
-  if (doc.status === 'error') return <ErrorState error={doc.error} onRetry={doc.reload} />;
-  const d = doc.data;
-  const langNames: Record<string, string> = { kk: 'Қазақша', ru: 'Русский', en: 'English' };
+  if (!valid) return <NotFoundState />;
+  if (state.loading) return <Loading label={t.common.loading} />;
+  if (state.error) {
+    if (isApiError(state.error) && state.error.status === 404) return <NotFoundState />;
+    return <ErrorState error={state.error} onRetry={state.reload} />;
+  }
+  const doc = state.data;
+  if (!doc) return <NotFoundState />;
 
   return (
-    <article className="page page--reading legal">
-      <Link className="btn btn--text btn--small back-link" to={back}>
-        ← {t('legalTitle')}
-      </Link>
-      <h1 className="page-title">{d.title}</h1>
-      <p className="muted">{t('legalVersion', { version: d.version, date: date(d.effective_at) })}</p>
-      <section className="callout">
-        <h2 className="section__title">{t('legalSummary')}</h2>
-        <p>{d.summary}</p>
-      </section>
-      <section className="section">
-        <h2 className="section__title">{t('legalFullText')}</h2>
-        <div className="legal__body">{d.body}</div>
-      </section>
-      <p className="muted small">{t('legalAuthoritative')}</p>
-      <p className="muted small">{t('legalOperator', { name: d.operator.name, email: d.operator.contact_email })}</p>
-      {d.translations.length > 1 && (
-        <nav className="section" aria-label={t('legalOtherLanguages')}>
-          <h2 className="section__title">{t('legalOtherLanguages')}</h2>
-          <div className="chips">
-            {d.translations
-              .filter((tr) => tr.document_id !== d.document_id)
-              .map((tr) => (
-                <Link key={tr.document_id} className="filter-chip" to={path(`/legal/${tr.document_id}`)} hrefLang={tr.language}>
-                  {langNames[tr.language] ?? tr.language}
-                </Link>
-              ))}
-          </div>
-        </nav>
-      )}
+    <article className="stack-16" style={{ maxWidth: 760 }}>
+      <h1 className="t-headline-large">{doc.title}</h1>
+      <p className="t-body-small muted">
+        {t.docs.version(doc.version)} · {t.docs.effectiveFrom(fmt.shortWhen(doc.effective_at))}
+      </p>
+      {doc.summary && <div className="notice t-body-medium">{renderMarkdown(doc.summary)}</div>}
+      <div className="t-body-large stack-12">{renderMarkdown(doc.body)}</div>
     </article>
   );
+}
+
+/** Minimal Markdown → React (headings, lists, paragraphs, **bold**, links). No raw HTML is rendered. */
+export function renderMarkdown(source: string): ReactNode[] {
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const out: ReactNode[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  let para: string[] = [];
+
+  const flushPara = () => {
+    if (para.length) out.push(<p key={`p${out.length}`} style={{ margin: 0 }}>{inline(para.join(' '))}</p>);
+    para = [];
+  };
+  const flushList = () => {
+    if (!list) return;
+    const items = list.items.map((it, i) => <li key={i}>{inline(it)}</li>);
+    out.push(
+      list.ordered ? (
+        <ol key={`l${out.length}`} style={{ margin: 0, paddingLeft: 24 }}>{items}</ol>
+      ) : (
+        <ul key={`l${out.length}`} style={{ margin: 0, paddingLeft: 24 }}>{items}</ul>
+      ),
+    );
+    list = null;
+  };
+
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
+    const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (!line.trim()) {
+      flushPara();
+      flushList();
+    } else if (heading) {
+      flushPara();
+      flushList();
+      const level = heading[1].length;
+      const cls = level <= 1 ? 't-headline-small' : level === 2 ? 't-title-large' : 't-title-medium';
+      out.push(
+        <p key={`h${out.length}`} className={cls} role="heading" aria-level={Math.min(level + 1, 6)} style={{ marginTop: 8 }}>
+          {inline(heading[2])}
+        </p>,
+      );
+    } else if (bullet || numbered) {
+      flushPara();
+      const ordered = !!numbered;
+      if (!list || list.ordered !== ordered) {
+        flushList();
+        list = { ordered, items: [] };
+      }
+      list.items.push((bullet ?? numbered)![1]);
+    } else if (/^\s*\|/.test(line)) {
+      flushPara();
+      flushList();
+      if (!/^\s*\|[\s:|-]+\|\s*$/.test(line)) {
+        out.push(
+          <p key={`t${out.length}`} style={{ margin: 0 }}>
+            {inline(line.split('|').map((c) => c.trim()).filter(Boolean).join(' · '))}
+          </p>,
+        );
+      }
+    } else {
+      flushList();
+      para.push(line.trim());
+    }
+  }
+  flushPara();
+  flushList();
+  return out;
+}
+
+function inline(text: string): ReactNode[] {
+  const parts: ReactNode[] = [];
+  const re = /\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    if (m[1]) parts.push(<strong key={m.index}>{m[1]}</strong>);
+    else {
+      const href = m[3];
+      const safe = /^(https?:|mailto:|\/)/.test(href) ? href : '#';
+      parts.push(
+        <a key={m.index} className="link" href={safe} target={safe.startsWith('/') ? undefined : '_blank'} rel="noopener noreferrer">
+          {m[2]}
+        </a>,
+      );
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
 }

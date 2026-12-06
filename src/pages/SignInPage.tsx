@@ -1,600 +1,513 @@
-// Sign-in and registration on the web (BRQ-01 S3–S5, S10; FR-013). URL: /{lang}/sign-in?next=/ru/...
-// Same steps, limits and outcomes as the app, in a narrow content column; after sign-in the
-// visitor returns to the same page and the pending action is offered again.
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ApiError } from '../api/client';
-import { getLegalDocuments, register, requestSmsCode, signInWithGoogle, verifySmsCode } from '../api/endpoints';
-import type { DocumentRef, SmsVerifyResult, Tokens } from '../api/types';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { isApiError } from '../api/client';
+import { api } from '../api/endpoints';
+import type { DocumentVersion, LegalDocument, SmsCodeResponse } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
-import { Dialog } from '../components/Dialog';
-import { useHandoff } from '../components/Handoff';
-import { Icon } from '../components/Icon';
-import { LegalLinks } from '../components/LegalLinks';
-import { StateView } from '../components/ui';
+import { Button, useToast } from '../components/ui';
 import { useI18n } from '../i18n';
-import { useLimits } from '../lib/appConfig';
-import { loadCatalogs } from '../lib/catalogs';
-import { config } from '../lib/config';
-import { useMeta, useQuery } from '../lib/hooks';
-import { Link, navigate, useLocation } from '../lib/router';
-import { markPrivatePage } from '../lib/ssr';
+import { useCatalog } from '../lib/catalog';
+import { useDocumentMeta } from '../lib/meta';
+import { paths, safeNext } from '../lib/paths';
+import { useRouter, useSearchParams } from '../lib/router';
+import { useAsync } from '../lib/useAsync';
 
-/** Only allow returning to a path on this site. */
-function safeNext(next: string | null, fallback: string): string {
-  return next && next.startsWith('/') && !next.startsWith('//') ? next : fallback;
-}
+type Step =
+  | { kind: 'phone' }
+  | { kind: 'code'; phone: string; otp: SmsCodeResponse }
+  | { kind: 'register'; registrationToken: string; expiresAt: string };
 
-/** "7071234567" or "+7 707 123 45 67" → "+77071234567" */
-function normalizePhone(raw: string): string | null {
-  let digits = raw.replace(/\D/g, '');
-  if (digits.length === 10) digits = `7${digits}`;
-  if (digits.length === 11 && digits.startsWith('8')) digits = `7${digits.slice(1)}`;
-  return digits.length === 11 && digits.startsWith('7') ? `+${digits}` : null;
-}
-
-type Step = 'phone' | 'code' | 'register' | 'restricted';
-
+/** Web sign-in by SMS code and registration (BRQ-01 S3, S5; BRQ-12 S1 step 3, A14, A15). */
 export function SignInPage() {
-  const { t, tp, path, time } = useI18n();
-  const { signIn } = useAuth();
-  const { search } = useLocation();
-  const next = safeNext(search.get('next'), path(`/${config.defaultCity}`));
-  const expired = search.get('expired') === '1';
+  const { t, lang } = useI18n();
+  const { signedIn, signIn, expired } = useAuth();
+  const { navigate } = useRouter();
+  const search = useSearchParams();
+  const catalog = useCatalog();
+  const toast = useToast();
+  const [step, setStep] = useState<Step>({ kind: 'phone' });
 
-  const [step, setStep] = useState<Step>('phone');
-  const [phone, setPhone] = useState('');
-  const [code, setCode] = useState('');
-  const [otpId, setOtpId] = useState('');
-  const [registrationToken, setRegistrationToken] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  // BRQ-01 R7: a new code can be requested 60 s later; A11: limit dialog with the exact retry time.
-  const [resendAt, setResendAt] = useState<number>(0);
-  const [now, setNow] = useState(() => Date.now());
-  const [limitUntil, setLimitUntil] = useState<string | null>(null);
+  const fallback = paths.feed(lang, catalog.defaultCity?.slug ?? 'almaty');
+  const next = safeNext(search.get('next'), fallback);
+  const handoff = search.get('handoff');
+  const target = handoff ? `${next}${next.includes('?') ? '&' : '?'}handoff=${encodeURIComponent(handoff)}` : next;
 
+  useDocumentMeta({ title: `${t.auth.title} — Kezin`, noindex: true, lang });
+
+  // Already signed in (or just finished): go back to where the visitor came from.
   useEffect(() => {
-    if (step !== 'code') return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [step]);
+    if (signedIn) navigate(target, { replace: true });
+  }, [signedIn, navigate, target]);
 
-  markPrivatePage();
-  useMeta({ title: t('signInTitle'), noindex: true });
-
-  const errorText = (e: unknown) => {
-    if (!(e instanceof ApiError)) return t('errorText');
-    if (e.status === 0) return t('errorOffline');
-    if (e.status === 429) {
-      const retry = typeof e.details.retry_at === 'string' ? e.details.retry_at : null;
-      if (retry) {
-        setLimitUntil(retry);
-        return null;
-      }
-      return t('errorRateLimited');
-    }
-    if (e.status === 503) return t('codeDeliveryFailed');
-    if (e.status === 410 || e.errorCode.includes('EXPIRED')) return t('codeExpired');
-    if (e.errorCode.includes('INVALIDATED')) return t('codeNoAttempts');
-    if (e.status === 400 || e.status === 404 || e.errorCode.includes('OTP')) {
-      const left = e.details.attempts_left;
-      if (typeof left === 'number') return left > 0 ? tp('codeWrongLeft', left) : t('codeNoAttempts');
-      return t('codeWrong');
-    }
-    return t('errorText');
+  const finish = (tokens: Parameters<typeof signIn>[0], userId: string, restricted?: boolean) => {
+    signIn(tokens, userId);
+    if (restricted) toast(t.auth.restrictedText);
   };
-
-  const requestCode = async (normalized: string) => {
-    const res = await requestSmsCode(normalized);
-    setOtpId(res.otp_request_id);
-    setResendAt(new Date(res.resend_available_at).getTime());
-    setNow(Date.now());
-    setStep('code');
-  };
-
-  const resend = async () => {
-    const normalized = normalizePhone(phone);
-    if (!normalized) return;
-    setBusy(true);
-    setError(null);
-    setCode('');
-    try {
-      await requestCode(normalized);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResult = (res: SmsVerifyResult) => {
-    if (res.outcome === 'signed_in') {
-      signIn(res.tokens);
-      navigate(next, { replace: true });
-    } else if (res.outcome === 'registration_required') {
-      setRegistrationToken(res.registration_token);
-      setStep('register');
-    } else {
-      setStep('restricted');
-    }
-  };
-
-  const sendCode = async (e: FormEvent) => {
-    e.preventDefault();
-    const normalized = normalizePhone(phone);
-    if (!normalized) {
-      setError(t('phoneInvalid'));
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      await requestCode(normalized);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verify = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      handleResult(await verifySmsCode(otpId, code.trim()));
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (step === 'register') {
-    return (
-      <Registration
-        token={registrationToken}
-        onDone={(tokens) => {
-          signIn(tokens);
-          navigate(next, { replace: true });
-        }}
-        onRestart={() => {
-          setStep('phone');
-          setCode('');
-        }}
-      />
-    );
-  }
-  if (step === 'restricted') return <RestrictedAccount />;
 
   return (
-    <div className="auth__column">
-      <div className="form-card">
-        {step === 'code' && <Steps current={2} />}
-        <h1 className="t-headline">{step === 'code' ? t('codeTitle2') : t('signInHeadline')}</h1>
-        {expired && (
-          <p className="notice" role="status">
-            {t('sessionExpired')}
-          </p>
-        )}
-
-        {step === 'phone' ? (
-          <form onSubmit={sendCode} noValidate className="form">
-            <p className="t-body-l muted">{t('signInSub')}</p>
-            <label className="field">
-              <span className="field__label">{t('phoneLabel')}</span>
-              <input
-                className="field__input"
-                type="tel"
-                inputMode="tel"
-                autoComplete="tel"
-                placeholder="+7 7__ ___ __ __"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                aria-invalid={!!error}
-                autoFocus
-              />
-              {error ? (
-                <span className="field__error" role="alert">
-                  {error}
-                </span>
-              ) : (
-                <span className="field__helper">{t('phoneHelper')}</span>
-              )}
-            </label>
-            <button type="submit" className="btn btn--primary btn--block" disabled={busy} aria-busy={busy}>
-              {busy ? <span className="spinner spinner--small" aria-hidden="true" /> : t('getCode')}
-            </button>
-            {config.googleClientId && (
-              <>
-                <p className="or">{t('orDivider')}</p>
-                <GoogleButton onResult={handleResult} onError={(e) => setError(errorText(e))} />
-              </>
-            )}
-          </form>
-        ) : (
-          <form onSubmit={verify} noValidate className="form">
-            <p className="t-body-l muted">
-              {t('codeSentTo2', { phone: normalizePhone(phone) ?? phone })}{' '}
-              <button
-                type="button"
-                className="link"
-                style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer' }}
-                onClick={() => {
-                  setStep('phone');
-                  setCode('');
-                  setError(null);
-                }}
-              >
-                {t('changeNumber2')}
-              </button>
-            </p>
-            <div className="field">
-              <OtpInput value={code} onChange={setCode} invalid={!!error} label={t('codeLabel')} />
-              {error ? (
-                <span className="field__error" role="alert">
-                  {error}
-                </span>
-              ) : (
-                <span className="field__helper">{t('codeHelper')}</span>
-              )}
-            </div>
-            <button type="submit" className="btn btn--primary btn--block" disabled={busy || code.length < 6} aria-busy={busy}>
-              {busy ? <span className="spinner spinner--small" aria-hidden="true" /> : t('signInButton')}
-            </button>
-            {resendAt > now ? (
-              <p className="resend">{t('resendIn', { time: (() => { const sec = Math.ceil((resendAt - now) / 1000); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; })() })}</p>
-            ) : (
-              <button type="button" className="btn btn--text btn--block" disabled={busy} onClick={resend}>
-                {t('resendCode')}
-              </button>
-            )}
-          </form>
-        )}
-        <LegalLinks />
-      </div>
-      {limitUntil && (
-        <Dialog title={t('limitTitle')} onClose={() => setLimitUntil(null)}>
-          <p className="dialog__text">{t('limitRetryAt', { time: time(limitUntil) })}</p>
-          <div className="dialog__actions">
-            <button type="button" className="btn btn--primary" onClick={() => setLimitUntil(null)}>
-              {t('okButton')}
-            </button>
-          </div>
-        </Dialog>
+    <div className="auth-card">
+      {expired && step.kind === 'phone' && (
+        <div className="notice notice--warning t-body-medium" role="status">
+          {t.auth.sessionExpired}
+        </div>
+      )}
+      {step.kind === 'phone' && <PhoneStep onSent={(phone, otp) => setStep({ kind: 'code', phone, otp })} />}
+      {step.kind === 'code' && (
+        <CodeStep
+          phone={step.phone}
+          otp={step.otp}
+          onBack={() => setStep({ kind: 'phone' })}
+          onResent={(otp) => setStep({ kind: 'code', phone: step.phone, otp })}
+          onSignedIn={finish}
+          onRegister={(registrationToken, expiresAt) => setStep({ kind: 'register', registrationToken, expiresAt })}
+        />
+      )}
+      {step.kind === 'register' && (
+        <RegisterStep
+          registrationToken={step.registrationToken}
+          onDone={(tokens, userId) => finish(tokens, userId)}
+          onExpired={() => {
+            toast(t.auth.regExpired);
+            setStep({ kind: 'phone' });
+          }}
+        />
       )}
     </div>
   );
 }
 
-/** Sign in with Google (BRQ-01 S4) via Google Identity Services. Shown only when VITE_GOOGLE_CLIENT_ID is set. */
-function GoogleButton({ onResult, onError }: { onResult: (r: SmsVerifyResult) => void; onError: (e: unknown) => void }) {
-  const { t, lang } = useI18n();
-  const box = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    type Gsi = {
-      accounts: {
-        id: {
-          initialize: (o: { client_id: string; callback: (r: { credential: string }) => void }) => void;
-          renderButton: (el: HTMLElement, o: Record<string, unknown>) => void;
-        };
-      };
-    };
-    const w = window as unknown as { google?: Gsi };
-    const render = () => {
-      if (!w.google || !box.current) return;
-      w.google.accounts.id.initialize({
-        client_id: config.googleClientId,
-        callback: (r) => signInWithGoogle(r.credential).then(onResult, onError),
-      });
-      w.google.accounts.id.renderButton(box.current, { theme: 'outline', size: 'large', shape: 'pill', text: 'signin_with', locale: lang, width: 320 });
-    };
-    if (w.google) return render();
-    const script = document.createElement('script');
-    script.src = 'https://accounts.google.com/gsi/client';
-    script.async = true;
-    script.onload = render;
-    document.head.appendChild(script);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lang]);
-
-  return <div ref={box} className="google-button" aria-label={t('googleSignIn')} />;
+function formatPhone(digits: string): string {
+  const d = digits.slice(0, 10);
+  const parts = [d.slice(0, 3), d.slice(3, 6), d.slice(6, 8), d.slice(8, 10)].filter(Boolean);
+  return parts.join(' ');
 }
 
-function RestrictedAccount() {
+function errorText(error: unknown, fallback: string): string {
+  if (isApiError(error)) {
+    if (error.status === 0) return fallback;
+    if (error.details?.field_errors?.length) return error.details.field_errors.map((f) => f.message).join(' ');
+    if (error.message) return error.message;
+  }
+  return fallback;
+}
+
+function PhoneStep({ onSent }: { onSent: (phone: string, otp: SmsCodeResponse) => void }) {
   const { t } = useI18n();
-  const handoff = useHandoff();
-  return (
-    <StateView illustration="blocked" title={t('registrationTitle')} text={t('registrationText')}>
-      <button type="button" className="btn btn--primary" onClick={() => handoff({ reason: 'generic', appPath: 'account' })}>
-        {t('handoffOpen')}
-      </button>
-    </StateView>
-  );
-}
-
-// ---- registration (BRQ-01 S5): consents → date of birth → name, city and interests ----
-
-function Registration({ token, onDone, onRestart }: { token: string; onDone: (tokens: Tokens) => void; onRestart: () => void }) {
-  const { t, lang, path } = useI18n();
-  const limits = useLimits();
-  const [step, setStep] = useState(1);
-  const [c1, setC1] = useState(false);
-  const [c5, setC5] = useState(false);
-  const [birth, setBirth] = useState('');
-  const [name, setName] = useState('');
-  const [cityId, setCityId] = useState('');
-  const [interests, setInterests] = useState<string[]>([]);
+  const [digits, setDigits] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [underAge, setUnderAge] = useState(false);
-
-  const legal = useQuery(`legal:${lang}`, () => getLegalDocuments(lang));
-  const catalogs = useQuery(`catalogs:${lang}:${config.defaultCity}`, () => loadCatalogs(lang, config.defaultCity));
-  useEffect(() => {
-    if (!cityId && catalogs.data) setCityId(catalogs.data.cities.find((c) => c.is_default)?.id ?? catalogs.data.cities[0]?.id ?? '');
-  }, [catalogs.data, cityId]);
-
-  if (underAge) {
-    return <StateView illustration="age_restricted" title={t('regUnderAgeTitle')} text={t('regUnderAge', { age: limits.minimum_age_years })} />;
-  }
-
-  const docLink = (type: string, label: string) => (
-    <Link key={type} to={path(`/legal?type=${type}`)} target="_blank" rel="noopener noreferrer">
-      {label}
-      <Icon name="open_in_new" size={16} />
-    </Link>
-  );
-
-  const ageOf = (iso: string) => {
-    const d = new Date(`${iso}T00:00:00`);
-    const now = new Date();
-    let age = now.getFullYear() - d.getFullYear();
-    if (now.getMonth() < d.getMonth() || (now.getMonth() === d.getMonth() && now.getDate() < d.getDate())) age--;
-    return age;
-  };
-
-  const next1 = () => {
-    setError(null);
-    setStep(2);
-  };
-  const next2 = () => {
-    if (!birth) return setError(t('regBirthLabel'));
-    if (ageOf(birth) < limits.minimum_age_years) return setUnderAge(true);
-    setError(null);
-    setStep(3);
-  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = name.trim();
-    if (trimmed.length < limits.display_name_min_length || trimmed.length > limits.display_name_max_length) {
-      setError(t('regNameHelper', { min: limits.display_name_min_length, max: limits.display_name_max_length }));
+    if (digits.length !== 10) {
+      setError(t.auth.errorPhone);
       return;
     }
-    const items = legal.data?.items ?? [];
-    const ref = (type: string): DocumentRef[] => items.filter((d) => d.document_type === type).map((d) => ({ document_type: d.document_type, version: d.version }));
-    const documents = [...ref('terms_of_service'), ...ref('privacy_policy'), ...ref('personal_data_consent'), ...(c5 ? ref('consent_c5_marketing') : [])];
     setBusy(true);
     setError(null);
+    const phone = `+7${digits}`;
     try {
-      const r = await register({
-        registration_token: token,
-        consents: { c1_granted: c1, c5_granted: c5, documents },
-        date_of_birth: birth,
-        display_name: trimmed,
-        interest_ids: interests,
-        city_id: cityId,
-        device: { platform: 'web', device_label: navigator.userAgent.slice(0, 60) },
-      });
-      onDone(r.tokens);
+      onSent(phone, await api.requestSmsCode(phone));
     } catch (err) {
-      const code = err instanceof ApiError ? err.errorCode : '';
-      const status = err instanceof ApiError ? err.status : -1;
-      if (status === 410 || code.includes('TOKEN')) {
-        setError(t('regErrorToken'));
-        setTimeout(onRestart, 2500);
-      } else if (code.includes('UNDER_AGE')) setUnderAge(true);
-      else if (status === 409) setError(t('regErrorAlready'));
-      else if (code.includes('DOCUMENT')) setError(t('regErrorDocuments'));
-      else if (code.includes('CATALOG') || code.includes('CITY') || code.includes('INTEREST')) setError(t('regErrorCatalog'));
-      else setError(status === 0 ? t('errorOffline') : t('errorText'));
+      setError(errorText(err, t.errors.network));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="auth__column">
-      <div className="form-card">
-        <Steps current={step} />
-        <h1 className="t-headline">{step === 1 ? t('regConsentsTitle') : step === 2 ? t('regBirthHeadline') : t('regAboutTitle')}</h1>
-
-        {step === 1 && (
-          <div className="form">
-            <p className="t-body-l muted">{t('regConsentsText')}</p>
-            <div className="doc-links">
-              {docLink('terms_of_service', t('docTerms'))}
-              {docLink('privacy_policy', t('docPrivacy'))}
-              {docLink('personal_data_consent', t('docPersonalData'))}
-            </div>
-            <label className="checkbox">
-              <input type="checkbox" checked={c1} onChange={(e) => setC1(e.target.checked)} />
-              <span className="checkbox__text">
-                {t('regC1Short')}
-                <span className="field__helper">{t('regRequired')}</span>
-              </span>
-            </label>
-            <label className="checkbox">
-              <input type="checkbox" checked={c5} onChange={(e) => setC5(e.target.checked)} />
-              <span className="checkbox__text">
-                {t('regC5Short')}
-                <span className="field__helper">{t('regOptional')}</span>
-              </span>
-            </label>
-            {error && (
-              <p className="field__error" role="alert">
-                {error}
-              </p>
-            )}
-            {!c1 && <p className="field__helper">{t('regConsentRequired')}</p>}
-            {/* BRQ-01 A13: Continue stays disabled until C1 is ticked */}
-            <button type="button" className="btn btn--primary btn--block" disabled={!c1} onClick={next1}>
-              {t('regContinue')}
-            </button>
-          </div>
-        )}
-
-        {step === 2 && (
-          <div className="form">
-            <p className="t-body-l muted">{t('regBirthDescription', { age: limits.minimum_age_years })}</p>
-            <label className="field">
-              <span className="field__label">{t('regBirthLabel')}</span>
-              <input className="field__input" type="date" value={birth} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setBirth(e.target.value)} />
-            </label>
-            {error && (
-              <p className="field__error" role="alert">
-                {error}
-              </p>
-            )}
-            <div className="btn-row btn-row--equal">
-              <button type="button" className="btn btn--text" onClick={() => setStep(1)}>
-                {t('back')}
-              </button>
-              <button type="button" className="btn btn--primary" onClick={next2}>
-                {t('regContinue')}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === 3 && (
-          <form className="form" onSubmit={submit} noValidate>
-            <p className="t-body-l muted">{t('regAboutText')}</p>
-            <label className="field">
-              <span className="field__label">{t('regNameLabel')}</span>
-              <input
-                className="field__input"
-                value={name}
-                maxLength={limits.display_name_max_length}
-                autoComplete="given-name"
-                onChange={(e) => setName(e.target.value)}
-              />
-              <span className="field__helper">
-                {t('regNameHelper', { min: limits.display_name_min_length, max: limits.display_name_max_length })}
-              </span>
-            </label>
-            <label className="field">
-              <span className="field__label">{t('regCity')}</span>
-              <select className="select-pill" style={{ alignSelf: 'flex-start' }} value={cityId} onChange={(e) => setCityId(e.target.value)}>
-                {catalogs.data?.cities.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <fieldset className="field-group">
-              <legend className="field__label">{t('regInterests')}</legend>
-              <p className="field__helper">{t('regInterestsDescription')}</p>
-              <div className="chips">
-                {catalogs.data?.categories.map((c) => {
-                  const on = interests.includes(c.id);
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className={`filter-chip${on ? ' is-active' : ''}`}
-                      aria-pressed={on}
-                      onClick={() => setInterests((xs) => (on ? xs.filter((x) => x !== c.id) : [...xs, c.id]))}
-                    >
-                      {c.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </fieldset>
-            {error && (
-              <p className="field__error" role="alert">
-                {error}
-              </p>
-            )}
-            <div className="btn-row btn-row--equal">
-              <button type="button" className="btn btn--text" onClick={() => setStep(2)}>
-                {t('back')}
-              </button>
-              <button type="submit" className="btn btn--primary" disabled={busy} aria-busy={busy}>
-                {busy ? <span className="spinner spinner--small" aria-hidden="true" /> : t('regDone')}
-              </button>
-            </div>
-          </form>
+    <form className="stack-24" onSubmit={submit} noValidate>
+      <div className="stack-8">
+        <h1 className="t-headline-medium">{t.auth.title}</h1>
+        <p className="t-body-medium muted">{t.auth.subtitle}</p>
+      </div>
+      <div className="field">
+        <label className="field__label" htmlFor="phone">
+          {t.auth.phone}
+        </label>
+        <div className="phone-field">
+          <span className="phone-field__prefix">🇰🇿 +7</span>
+          <input
+            id="phone"
+            type="tel"
+            inputMode="numeric"
+            autoComplete="tel-national"
+            placeholder="700 123 45 67"
+            value={formatPhone(digits)}
+            aria-invalid={!!error}
+            aria-describedby="phone-hint"
+            autoFocus
+            onChange={(e) => {
+              let v = e.target.value.replace(/\D/g, '');
+              if (v.length > 10 && (v.startsWith('7') || v.startsWith('8'))) v = v.slice(1);
+              setDigits(v.slice(0, 10));
+              setError(null);
+            }}
+          />
+        </div>
+        {error ? (
+          <p className="field__error" role="alert" id="phone-hint">
+            {error}
+          </p>
+        ) : (
+          <p className="field__hint" id="phone-hint">
+            {t.auth.phoneHint}
+          </p>
         )}
       </div>
-    </div>
+      <Button type="submit" block loading={busy}>
+        {t.auth.getCode}
+      </Button>
+    </form>
   );
 }
 
-/** «Шаг N из 3» with a 3-segment progress bar (Figma 09 · BRQ-01 S10). */
-function Steps({ current }: { current: number }) {
+function useCountdown(untilIso: string) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [untilIso]);
+  return Math.max(0, Math.ceil((new Date(untilIso).getTime() - now) / 1000));
+}
+
+function CodeStep({
+  phone,
+  otp,
+  onBack,
+  onResent,
+  onSignedIn,
+  onRegister,
+}: {
+  phone: string;
+  otp: SmsCodeResponse;
+  onBack: () => void;
+  onResent: (otp: SmsCodeResponse) => void;
+  onSignedIn: (tokens: Parameters<ReturnType<typeof useAuth>['signIn']>[0], userId: string, restricted?: boolean) => void;
+  onRegister: (token: string, expiresAt: string) => void;
+}) {
   const { t } = useI18n();
-  return (
-    <div className="steps">
-      <p className="t-body-m muted">{t('regStep', { current, total: 3 })}</p>
-      <div className="steps__bar" aria-hidden="true">
-        {[1, 2, 3].map((i) => (
-          <span key={i} className={i <= current ? 'is-done' : ''} />
-        ))}
-      </div>
-    </div>
-  );
-}
+  const [code, setCode] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [resending, setResending] = useState(false);
+  const wait = useCountdown(otp.resend_available_at);
+  const length = otp.code_length || 6;
+  const submitted = useRef('');
 
-/** Six code cells; paste and autofill fill all of them (autocomplete="one-time-code"). */
-function OtpInput({ value, onChange, invalid, label }: { value: string; onChange: (v: string) => void; invalid: boolean; label: string }) {
-  const refs = useRef<(HTMLInputElement | null)[]>([]);
-  const set = (raw: string, from: number) => {
-    const digits = raw.replace(/\D/g, '');
-    if (!digits) return;
-    const chars = value.padEnd(6, ' ').split('');
-    for (let i = 0; i < digits.length && from + i < 6; i++) chars[from + i] = digits[i];
-    const next = chars.join('').replace(/\s+$/, '').replace(/ /g, '');
-    onChange(next.slice(0, 6));
-    refs.current[Math.min(5, from + digits.length)]?.focus();
+  const verify = async (value: string) => {
+    if (value.length !== length || submitted.current === value) return;
+    submitted.current = value;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.verifySmsCode(otp.otp_request_id, value);
+      if (result.outcome === 'signed_in') {
+        onSignedIn(result.tokens, result.user_id, result.session_scope === 'account_restricted');
+      } else {
+        onRegister(result.registration_token, result.registration_expires_at);
+      }
+    } catch (err) {
+      submitted.current = '';
+      if (isApiError(err) && err.details?.attempts_left != null) {
+        setError(err.message || t.auth.attemptsLeft(err.details.attempts_left));
+      } else {
+        setError(errorText(err, t.errors.network));
+      }
+      setCode('');
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const resend = async () => {
+    setResending(true);
+    setError(null);
+    try {
+      onResent(await api.requestSmsCode(phone));
+      setCode('');
+    } catch (err) {
+      setError(errorText(err, t.errors.network));
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const shownPhone = `+7 ${formatPhone(phone.slice(2))}`;
+
   return (
-    <div className="otp" role="group" aria-label={label} aria-invalid={invalid}>
-      {Array.from({ length: 6 }, (_, i) => (
+    <form
+      className="stack-24"
+      onSubmit={(e) => {
+        e.preventDefault();
+        verify(code);
+      }}
+      noValidate
+    >
+      <div className="stack-8">
+        <h1 className="t-headline-medium">{t.auth.codeTitle}</h1>
+        <p className="t-body-medium muted">{t.auth.codeSent(shownPhone)}</p>
+      </div>
+      <div className="field">
+        <label className="field__label" htmlFor="code">
+          {t.auth.code}
+        </label>
         <input
-          key={i}
-          ref={(el) => {
-            refs.current[i] = el;
-          }}
+          id="code"
+          className="field__control code-input"
           inputMode="numeric"
-          autoComplete={i === 0 ? 'one-time-code' : 'off'}
-          aria-label={`${label} ${i + 1}`}
-          maxLength={i === 0 ? 6 : 1}
-          value={value[i] ?? ''}
-          autoFocus={i === 0}
+          autoComplete="one-time-code"
+          maxLength={length}
+          value={code}
+          aria-invalid={!!error}
+          autoFocus
           onChange={(e) => {
-            if (e.target.value === '') {
-              onChange(value.slice(0, i) + value.slice(i + 1));
-              return;
-            }
-            set(e.target.value, i);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Backspace' && !value[i] && i > 0) {
-              refs.current[i - 1]?.focus();
-              onChange(value.slice(0, i - 1));
-            }
-          }}
-          onPaste={(e) => {
-            e.preventDefault();
-            set(e.clipboardData.getData('text'), 0);
+            const v = e.target.value.replace(/\D/g, '').slice(0, length);
+            setCode(v);
+            setError(null);
+            if (v.length === length) verify(v);
           }}
         />
-      ))}
-    </div>
+        {error && (
+          <p className="field__error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+      <Button type="submit" block loading={busy} disabled={code.length !== length}>
+        {t.auth.verify}
+      </Button>
+      <div className="row-8" style={{ justifyContent: 'space-between' }}>
+        <Button variant="text" onClick={onBack}>
+          {t.auth.changePhone}
+        </Button>
+        <Button variant="text" disabled={wait > 0} loading={resending} onClick={resend}>
+          {wait > 0 ? t.auth.resendIn(wait) : t.auth.resend}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function ageOn(dob: string, today: Date): number {
+  const [y, m, d] = dob.split('-').map(Number);
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Almaty', year: 'numeric', month: 'numeric', day: 'numeric' })
+    .formatToParts(today)
+    .reduce<Record<string, number>>((acc, p) => (p.type === 'literal' ? acc : { ...acc, [p.type]: Number(p.value) }), {});
+  let age = parts.year - y;
+  if (parts.month < m || (parts.month === m && parts.day < d)) age -= 1;
+  return age;
+}
+
+const C1_TYPES = ['terms_of_service', 'privacy_policy', 'personal_data_consent'] as const;
+
+function RegisterStep({
+  registrationToken,
+  onDone,
+  onExpired,
+}: {
+  registrationToken: string;
+  onDone: (tokens: Parameters<ReturnType<typeof useAuth>['signIn']>[0], userId: string) => void;
+  onExpired: () => void;
+}) {
+  const { t, lang } = useI18n();
+  const catalog = useCatalog();
+  const docs = useAsync(() => api.legalDocuments(lang).then((r) => r.items), [lang]);
+  const [name, setName] = useState('');
+  const [dob, setDob] = useState('');
+  const [cityId, setCityId] = useState('');
+  const [interests, setInterests] = useState<string[]>([]);
+  const [c1, setC1] = useState(false);
+  const [c5, setC5] = useState(false);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!cityId && catalog.defaultCity) setCityId(catalog.defaultCity.id);
+  }, [catalog.defaultCity, cityId]);
+
+  const current = useMemo(() => {
+    const map = new Map<string, LegalDocument>();
+    (docs.data ?? [])
+      .filter((d) => d.status === 'effective')
+      .forEach((d) => map.set(d.document_type, d));
+    return map;
+  }, [docs.data]);
+
+  const docLink = (type: string, label: string) => (
+    <a href={`/${lang}/legal/${type}`} target="_blank" rel="noopener noreferrer">
+      {label}
+    </a>
+  );
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const next: Record<string, string> = {};
+    const trimmed = name.trim();
+    if (trimmed.length < 2 || trimmed.length > 40) next.name = t.auth.errorName;
+    if (!dob) next.dob = t.auth.errorDob;
+    else if (ageOn(dob, new Date()) < 18) next.dob = t.auth.under18;
+    if (!cityId) next.city = t.auth.errorCity;
+    if (!c1) next.c1 = t.auth.errorConsent;
+    setErrors(next);
+    setFormError(null);
+    if (Object.keys(next).length) return;
+
+    const documents: DocumentVersion[] = [];
+    for (const type of C1_TYPES) {
+      const d = current.get(type);
+      if (d) documents.push({ document_type: type, version: d.version });
+    }
+    if (c5) {
+      const d = current.get('consent_c5_marketing');
+      if (d) documents.push({ document_type: 'consent_c5_marketing', version: d.version });
+    }
+
+    setBusy(true);
+    try {
+      const result = await api.register({
+        registration_token: registrationToken,
+        consents: { c1_granted: true, c5_granted: c5 && current.has('consent_c5_marketing'), documents },
+        date_of_birth: dob,
+        display_name: trimmed,
+        interest_ids: interests,
+        city_id: cityId,
+      });
+      onDone(result.tokens, result.user_id);
+    } catch (err) {
+      if (isApiError(err) && (err.code === 'REGISTRATION_TOKEN_INVALID' || err.status === 410)) {
+        onExpired();
+        return;
+      }
+      if (isApiError(err) && err.details?.field_errors?.length) {
+        const fe: Record<string, string> = {};
+        err.details.field_errors.forEach((f) => {
+          if (f.field_name.includes('display_name')) fe.name = f.message;
+          else if (f.field_name.includes('date_of_birth')) fe.dob = f.message;
+          else if (f.field_name.includes('city')) fe.city = f.message;
+          else fe.form = f.message;
+        });
+        setErrors(fe);
+        if (fe.form) setFormError(fe.form);
+      } else {
+        setFormError(errorText(err, t.errors.generic));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const maxDob = new Date().toISOString().slice(0, 10);
+
+  return (
+    <form className="stack-24" onSubmit={submit} noValidate>
+      <div className="stack-8">
+        <h1 className="t-headline-medium">{t.auth.regTitle}</h1>
+        <p className="t-body-medium muted">{t.auth.regSubtitle}</p>
+      </div>
+
+      <div className="field">
+        <label className="field__label" htmlFor="reg-name">
+          {t.auth.name}
+        </label>
+        <input
+          id="reg-name"
+          className="field__control"
+          value={name}
+          maxLength={40}
+          autoComplete="given-name"
+          aria-invalid={!!errors.name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <p className={errors.name ? 'field__error' : 'field__hint'}>{errors.name ?? t.auth.nameHint}</p>
+      </div>
+
+      <div className="field">
+        <label className="field__label" htmlFor="reg-dob">
+          {t.auth.dob}
+        </label>
+        <input
+          id="reg-dob"
+          type="date"
+          className="field__control"
+          value={dob}
+          min="1900-01-01"
+          max={maxDob}
+          autoComplete="bday"
+          aria-invalid={!!errors.dob}
+          onChange={(e) => setDob(e.target.value)}
+        />
+        <p className={errors.dob ? 'field__error' : 'field__hint'}>{errors.dob ?? t.auth.dobHint}</p>
+      </div>
+
+      <div className="field">
+        <label className="field__label" htmlFor="reg-city">
+          {t.auth.city}
+        </label>
+        <select
+          id="reg-city"
+          className="field__control"
+          value={cityId}
+          aria-invalid={!!errors.city}
+          onChange={(e) => setCityId(e.target.value)}
+        >
+          {catalog.cities.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+        {errors.city && <p className="field__error">{errors.city}</p>}
+      </div>
+
+      {catalog.categories.length > 0 && (
+        <fieldset className="field" style={{ border: 0, padding: 0, margin: 0 }}>
+          <legend className="field__label">{t.auth.interests}</legend>
+          <p className="field__hint" style={{ marginBottom: 8 }}>
+            {t.auth.interestsHint}
+          </p>
+          <div className="chip-row">
+            {catalog.categories.map((c) => {
+              const on = interests.includes(c.id);
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  className="chip"
+                  aria-pressed={on}
+                  onClick={() => setInterests((prev) => (on ? prev.filter((id) => id !== c.id) : [...prev, c.id]))}
+                >
+                  {c.name}
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
+      )}
+
+      <div className="stack-12">
+        <label className="checkbox">
+          <input type="checkbox" checked={c1} onChange={(e) => setC1(e.target.checked)} aria-invalid={!!errors.c1} />
+          <span>
+            {t.auth.consentC1} {docLink('terms_of_service', t.docs.terms_of_service)},{' '}
+            {docLink('privacy_policy', t.docs.privacy_policy)}, {docLink('personal_data_consent', t.docs.personal_data_consent)}
+          </span>
+        </label>
+        {errors.c1 && <p className="field__error">{errors.c1}</p>}
+        <label className="checkbox">
+          <input type="checkbox" checked={c5} onChange={(e) => setC5(e.target.checked)} />
+          <span>{t.auth.consentC5}</span>
+        </label>
+      </div>
+
+      {formError && (
+        <p className="field__error" role="alert">
+          {formError}
+        </p>
+      )}
+      <Button type="submit" block loading={busy}>
+        {t.auth.createAccount}
+      </Button>
+    </form>
   );
 }

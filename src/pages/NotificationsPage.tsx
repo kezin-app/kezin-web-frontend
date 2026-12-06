@@ -1,126 +1,159 @@
-// Notification center, last 30 days, newest first, grouped Today / Earlier, unread highlighted
-// (BRQ-12 S6.2, BRQ-10 S3). URL: /{lang}/notifications
 import { useState } from 'react';
-import { getNotifications, markAllRead, markRead } from '../api/endpoints';
+import { api } from '../api/endpoints';
 import type { NotificationItem } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
-import { SkeletonList, useSnackbar } from '../components/Feedback';
+import { ErrorState } from '../components/ErrorState';
 import { useHandoff } from '../components/Handoff';
 import { Icon, type IconName } from '../components/Icon';
-import { RegistrationWall } from '../components/RegistrationWall';
-import { ErrorState, StateView } from '../components/ui';
+import { Button, Loading, EmptyIllustration, StateView, useToast } from '../components/ui';
 import { useI18n } from '../i18n';
-import { config } from '../lib/config';
-import { useMeta, useQuery } from '../lib/hooks';
-import { navigate } from '../lib/router';
-import { markPrivatePage } from '../lib/ssr';
+import { useDocumentMeta } from '../lib/meta';
+import { paths } from '../lib/paths';
+import { useRouter } from '../lib/router';
+import { useAsync } from '../lib/useAsync';
 
+const ICONS: Partial<Record<string, IconName>> = {
+  join_request_received: 'users',
+  join_request_decided: 'check',
+  waitlist_promoted: 'check',
+  event_changed: 'mapPin',
+  event_cancelled: 'x',
+  reminder_24h: 'clock',
+  reminder_2h: 'clock',
+  event_review_status: 'info',
+  chat_message: 'message',
+  case_update: 'info',
+  decision_applied: 'warning',
+  event_invitation: 'person',
+  account_security: 'lock',
+  data_export: 'info',
+  check_off_reminder: 'clock',
+  marketing_recommendation: 'calendar',
+  marketing_news: 'bell',
+  incident_notice: 'warning',
+};
+
+/** Notification center of the last 30 days, read-only with "Mark all as read" (BRQ-12 S6 step 2). */
 export function NotificationsPage() {
-  const { signedIn, ready } = useAuth();
-  const { t } = useI18n();
-  markPrivatePage();
-  useMeta({ title: t('notificationsTitle'), noindex: true }); // R4, R13
-  if (!ready) return <SkeletonList />;
-  if (!signedIn) return <RegistrationWall section="notifications" />; // A14
-  return <Notifications />;
-}
+  const { t, lang, fmt } = useI18n();
+  const { setUnreadNotifications } = useAuth();
+  const toast = useToast();
+  const state = useAsync(() => api.notifications(), [lang]);
+  const [marking, setMarking] = useState(false);
 
-const dayKey = (iso: string) => new Intl.DateTimeFormat('en-CA', { timeZone: config.timeZone }).format(new Date(iso));
+  useDocumentMeta({ title: t.notifications.pageTitle, noindex: true, lang });
 
-function Notifications() {
-  const { t, path, lang, dateTime, ago } = useI18n();
-  const { setNotificationsBadge } = useAuth();
-  const handoff = useHandoff();
-  const snackbar = useSnackbar();
-  const list = useQuery(`notifications:${lang}`, () => getNotifications());
-  const [readIds, setReadIds] = useState<Set<string>>(new Set());
-  const [allRead, setAllRead] = useState(false);
+  const items = state.data?.items ?? [];
+  const hasUnread = items.some((i) => !i.is_read);
+  const todayKey = fmt.dayKey(new Date());
+  const today = items.filter((i) => fmt.dayKey(i.created_at) === todayKey);
+  const earlier = items.filter((i) => fmt.dayKey(i.created_at) !== todayKey);
 
-  useMeta({ title: t('notificationsTitle'), noindex: true });
-
-  const isRead = (n: NotificationItem) => allRead || n.is_read || readIds.has(n.notification_id);
-
-  const open = async (n: NotificationItem) => {
-    if (!isRead(n)) {
-      setReadIds((s) => new Set(s).add(n.notification_id));
-      markRead(n.notification_id).then((r) => setNotificationsBadge(r.unread_count)).catch(() => undefined);
-    }
-    // Opens the target on the web if it exists here, otherwise hands off to the app.
-    const { target } = n;
-    if (target.type === 'event' && target.event_id) navigate(path(`/e/${target.event_id}`));
-    else if (target.type === 'chat' && target.event_id) handoff({ reason: 'chat', appPath: `event/${target.event_id}/chat` });
-    else if (target.type !== 'none') handoff({ reason: 'generic', appPath: `notifications/${n.notification_id}` });
-  };
-
-  const readAll = async () => {
-    setAllRead(true);
+  const markAll = async () => {
+    setMarking(true);
     try {
-      const r = await markAllRead();
-      setNotificationsBadge(r.unread_count);
-      snackbar(t('snackAllRead'));
+      const r = await api.markAllRead();
+      setUnreadNotifications(r.unread_count);
+      state.setData((prev) => ({ ...prev!, items: prev!.items.map((i) => ({ ...i, is_read: true })) }));
+      toast(t.notifications.allRead);
     } catch {
-      setAllRead(false);
+      toast(t.errors.generic);
+    } finally {
+      setMarking(false);
     }
   };
 
-  const items = [...(list.data?.items ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at));
-  const hasUnread = items.some((n) => !isRead(n));
-  const today = dayKey(new Date().toISOString());
-  const groups = [
-    { key: 'today', title: t('notifToday'), items: items.filter((n) => dayKey(n.created_at) === today) },
-    { key: 'earlier', title: t('notifEarlier'), items: items.filter((n) => dayKey(n.created_at) !== today) },
-  ].filter((g) => g.items.length > 0);
-
-  // Icon by kind, as in Figma: place → map pin, people → person, time → clock, chat → chat bubble.
-  const iconFor = (n: NotificationItem): IconName =>
-    n.target.type === 'chat'
-      ? 'chats_outline'
-      : /request|decision|join|member|participant/i.test(n.type)
-        ? 'person'
-        : /remind|start|time|attendance/i.test(n.type)
-          ? 'clock'
-          : n.target.type === 'event'
-            ? 'map_pin'
-            : 'bell';
+  const markOne = (id: string) => {
+    state.setData((prev) => ({ ...prev!, items: prev!.items.map((i) => (i.notification_id === id ? { ...i, is_read: true } : i)) }));
+  };
 
   return (
-    <div className="content content--reading">
-      <header className="page-head">
-        <h1 className="t-headline">{t('notificationsTitle')}</h1>
-        <p className="t-body-l">{t('notifSubtitle')}</p>
-      </header>
-
-      {list.status === 'loading' && <SkeletonList />}
-      {list.status === 'error' && <ErrorState error={list.error} onRetry={list.reload} />}
-      {list.status === 'success' && items.length === 0 && <StateView illustration="empty" title={t('notificationsEmptyTitle')} text={t('notificationsEmptyText')} />}
-      {groups.map((g, i) => (
-        <section key={g.key} className="notif-group">
-          <div className="notif-group__head">
-            <h2 className="t-title-s">{g.title}</h2>
-            {i === 0 && hasUnread && (
-              <button type="button" className="btn btn--text btn--small" onClick={readAll}>
-                {t('readAll')}
-              </button>
-            )}
-          </div>
-          <ul className="notif-group">
-            {g.items.map((n) => (
-              <li key={n.notification_id}>
-                <button type="button" className={`notification${isRead(n) ? '' : ' is-unread'}`} onClick={() => open(n)}>
-                  <Icon name={iconFor(n)} size={24} />
-                  <span className="notification__body">
-                    <span className="notification__type">{n.title}</span>
-                    {n.event_title && <span className="notification__event">{n.event_title}</span>}
-                    <span className="notification__text">{n.message}</span>
-                    <span className="notification__time">{g.key === 'today' ? ago(n.created_at) : dateTime(n.created_at)}</span>
-                  </span>
-                  {!isRead(n) && <span className="unread-dot" role="img" aria-label={t('unread')} />}
-                </button>
-              </li>
+    <>
+      <div className="page__intro">
+        <h1 className="t-headline-large">{t.notifications.title}</h1>
+        <p className="t-body-medium muted">{t.notifications.intro}</p>
+      </div>
+      {state.loading && !state.data ? (
+        <Loading label={t.common.loading} />
+      ) : state.error ? (
+        <ErrorState error={state.error} onRetry={state.reload} />
+      ) : items.length === 0 ? (
+        <StateView illustration={<EmptyIllustration />} title={t.notifications.empty} text={t.notifications.emptyText} />
+      ) : (
+        <div className="stack-16">
+          {[
+            { key: 'today', title: t.common.today, list: today },
+            { key: 'earlier', title: t.common.earlier, list: earlier },
+          ]
+            .filter((g) => g.list.length > 0)
+            .map((group, index) => (
+              <section key={group.key} className="stack-8" aria-labelledby={`n-${group.key}`}>
+                <div className="section-head">
+                  <h2 id={`n-${group.key}`} className="t-title-large">
+                    {group.title}
+                  </h2>
+                  {index === 0 && hasUnread && (
+                    <Button variant="text" small loading={marking} onClick={markAll}>
+                      {t.notifications.markAll}
+                    </Button>
+                  )}
+                </div>
+                <ul className="notif-list" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                  {group.list.map((item) => (
+                    <li key={item.notification_id}>
+                      <NotificationRow item={item} onRead={markOne} />
+                    </li>
+                  ))}
+                </ul>
+              </section>
             ))}
-          </ul>
-        </section>
-      ))}
-    </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function NotificationRow({ item, onRead }: { item: NotificationItem; onRead: (id: string) => void }) {
+  const { t, lang, fmt } = useI18n();
+  const { setUnreadNotifications } = useAuth();
+  const { navigate } = useRouter();
+  const openHandoff = useHandoff();
+
+  const ago = () => {
+    const minutes = Math.floor((Date.now() - new Date(item.created_at).getTime()) / 60000);
+    if (minutes < 1) return t.common.justNow;
+    if (minutes < 60) return t.common.minutesAgo(minutes);
+    if (minutes < 24 * 60) return t.common.hoursAgo(Math.floor(minutes / 60));
+    return fmt.shortWhen(item.created_at);
+  };
+
+  const open = () => {
+    if (!item.is_read) {
+      onRead(item.notification_id);
+      api.markRead(item.notification_id).then((r) => setUnreadNotifications(r.unread_count), () => {});
+    }
+    const target = item.target;
+    // A tap opens the target on the web if it exists there, otherwise hands off to the app (S6 step 2).
+    if (target.type === 'event' && target.event_id) navigate(paths.event(lang, target.event_id));
+    else if (target.type === 'chat') openHandoff({ kind: 'chat', chatId: target.chat_id ?? undefined, eventId: target.event_id ?? undefined });
+    else if (target.type === 'settings' || target.type === 'notification_settings') openHandoff({ kind: 'settings' });
+    else if (target.type === 'none') return;
+    else if (target.event_id) openHandoff({ kind: 'event', eventId: target.event_id });
+    else openHandoff({ kind: 'other' });
+  };
+
+  return (
+    <button type="button" className={`notif${item.is_read ? '' : ' notif--unread'}`} onClick={open}>
+      <span className="notif__icon">
+        <Icon name={ICONS[item.type] ?? 'bell'} size={20} />
+      </span>
+      <span className="notif__body">
+        <span className="t-title-small">{item.title || t.notifTypes.fallback}</span>
+        {item.event_title && <span className="t-title-small" style={{ fontWeight: 400 }}>{item.event_title}</span>}
+        {item.message && <span className="t-body-small muted">{item.message}</span>}
+        <span className="t-body-small muted">{ago()}</span>
+      </span>
+      {!item.is_read && <span className="notif__dot" aria-label="●" />}
+    </button>
   );
 }

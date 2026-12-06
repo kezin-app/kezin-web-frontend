@@ -1,0 +1,59 @@
+/* Kezin design tokens — values copied from the Figma variables (file 7l2e5xOni22SaMrFMbhnQ5).
+   Light scheme only on the web for now; names follow the Material 3 roles used in Figma. */
+:root {
+  /* Schemes */
+  --kz-surface: #fafafa;
+  --kz-surface-container-lowest: #ffffff;
+  --kz-surface-container: #f2f2f2;
+  --kz-surface-container-high: #ececec;
+  --kz-on-surface: #1d1d1d;
+  --kz-on-surface-variant: #4a4a4a;
+  --kz-primary: #181818;
+  --kz-on-primary: #ffffff;
+  --kz-primary-container: #e6e6e6;
+  --kz-on-primary-container: #181818;
+  --kz-secondary-container: #eeeeee;
+  --kz-on-secondary-container: #232323;
+  --kz-tertiary-container: #ffb84d;
+  --kz-on-tertiary-container: #525252;
+  --kz-outline: #7b7b7b;
+  --kz-outline-variant: #c8c8c8;
+  --kz-error: #b3261e;
+  --kz-error-container: #f9dedc;
+  --kz-on-error-container: #410e0b;
+  --kz-success-container: #d7f2dc;
+  --kz-on-success-container: #0f3d1a;
+
+  /* Brand */
+  --kz-brand: #5726d2;
+  --kz-brand-container: #ece6fb;
+  --kz-on-brand: #ffffff;
+  --kz-badge: #d32f2f;
+
+  /* Spacing */
+  --kz-s-2: 2px;
+  --kz-s-4: 4px;
+  --kz-s-8: 8px;
+  --kz-s-12: 12px;
+  --kz-s-16: 16px;
+  --kz-s-24: 24px;
+  --kz-s-32: 32px;
+  --kz-s-40: 40px;
+  --kz-s-48: 48px;
+  --kz-s-64: 64px;
+
+  /* Radius */
+  --kz-r-small: 8px;
+  --kz-r-medium: 12px;
+  --kz-r-large: 16px;
+  --kz-r-extra-large: 28px;
+  --kz-r-full: 1000px;
+
+  /* Typography (M3 type scale) */
+  --kz-font: 'Roboto', system-ui, -apple-system, 'Segoe UI', Arial, sans-serif;
+  --kz-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.12), 0 1px 3px 1px rgba(0, 0, 0, 0.06);
+  --kz-shadow-3: 0 4px 8px 3px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.16);
+
+  --kz-content-max: 1080px;
+  --kz-bottom-nav-h: 80px;
+}
